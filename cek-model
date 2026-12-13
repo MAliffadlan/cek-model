@@ -1,0 +1,1179 @@
+#!/usr/bin/env python3
+"""
+cek-model — Audit keaslian model, masking, substitusi, hidden prompt, akurasi logika,
+thinking, tool calling, vision, metadata /models, & privasi di 9Router / OpenAI-compatible API.
+
+Usage:
+  cek-model <provider/model>                Audit lengkap 1 model (metadata, logika, thinking, tools, vision)
+  cek-model <combo_name>                    Audit cepat semua model di combo (tambah --deep untuk tools+vision)
+  cek-model --via-router <provider/model>   Paksa lewat 9Router (http://127.0.0.1:20128/v1)
+  cek-model --url <URL> --key <KEY> <model> Cek endpoint custom langsung sebelum masuk 9Router
+  cek-model --json <provider/model>         Output terstruktur JSON
+"""
+import argparse
+import base64
+import json
+import os
+import re
+import sqlite3
+import struct
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+
+ROUTER_URL = os.environ.get("ROUTER_URL", "http://127.0.0.1:20128/v1")
+ROUTER_KEY = os.environ.get("ROUTER_KEY", "")
+DB_PATH = os.environ.get("ROUTER_DB", os.path.expanduser("~/.9router/db/data.sqlite"))
+
+USE_COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+
+
+def _c(code):
+    return code if USE_COLOR else ""
+
+
+BOLD = _c("\033[1m")
+DIM = _c("\033[2m")
+RED = _c("\033[91m")
+GREEN = _c("\033[92m")
+YELLOW = _c("\033[93m")
+ORANGE = _c("\033[38;5;208m")
+CYAN = _c("\033[96m")
+BLUE = _c("\033[94m")
+RESET = _c("\033[0m")
+
+_MODELS_CACHE = {}
+
+OFFICIAL_HOSTS = {
+    "api.openai.com": ("OpenAI Official", "gpt"),
+    "api.anthropic.com": ("Anthropic Official", "claude"),
+    "api.deepseek.com": ("DeepSeek Official", "deepseek"),
+    "generativelanguage.googleapis.com": ("Google Gemini Official", "gemini"),
+    "api.x.ai": ("xAI Official", "grok"),
+    "api.mistral.ai": ("Mistral Official", "mistral"),
+    "api.moonshot.ai": ("Moonshot Official", "kimi"),
+    "api.moonshot.cn": ("Moonshot CN Official", "kimi"),
+    "dashscope.aliyuncs.com": ("Alibaba DashScope Official", "qwen"),
+    "dashscope-intl.aliyuncs.com": ("Alibaba DashScope Official", "qwen"),
+    "open.bigmodel.cn": ("Zhipu Official", "glm"),
+    "api.z.ai": ("Z.ai Official", "glm"),
+    "openrouter.ai": ("OpenRouter", None),
+    "integrate.api.nvidia.com": ("NVIDIA NIM", None),
+    "api.groq.com": ("Groq", None),
+    "api.cerebras.ai": ("Cerebras", None),
+    "api.together.xyz": ("Together AI", None),
+    "api.fireworks.ai": ("Fireworks AI", None),
+}
+
+MULTIMODAL_EXPECTED_HINTS = (
+    "claude-3", "claude-4", "claude-5", "claude-opus", "claude-sonnet", "claude-haiku", "claude-fable",
+    "gemini-", "gpt-4o", "gpt-5", "gpt-6", "-vl", "vision", "omni", "kimi-k2.5", "kimi-k3",
+)
+
+REASONING_EXPECTED_HINTS = (
+    "deepseek-r1", "deepseek-v4", "o1", "o3", "o4", "thinking", "reasoner", "reasoning",
+)
+
+
+def make_solid_png_b64(w=32, h=32, rgb=(230, 20, 20)):
+    """Generate a guaranteed valid PNG (32x32 so vision encoders with min-size >=28px accept it)."""
+    def chunk(tag, data):
+        return (
+            struct.pack("!I", len(data))
+            + tag
+            + data
+            + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        )
+
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    row = b"\x00" + bytes(rgb) * w
+    idat = zlib.compress(row * h, 9)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+    return base64.b64encode(png).decode("ascii")
+
+
+RED_PNG_32_B64 = make_solid_png_b64(32, 32, (230, 20, 20))
+
+
+def load_db_context():
+    """Read combos, OpenAI-compatible nodes, active keys, and prompt settings from 9Router SQLite."""
+    global ROUTER_KEY
+    combos = {}
+    prefix_map = {}
+    router_overhead = 0
+
+    if not os.path.exists(DB_PATH):
+        return combos, prefix_map, 900
+
+    try:
+        conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+
+        for name, models_raw in conn.execute("SELECT name, models FROM combos").fetchall():
+            try:
+                parsed = json.loads(models_raw)
+                cleaned = []
+                for item in parsed:
+                    if isinstance(item, str):
+                        cleaned.append(item)
+                    elif isinstance(item, dict) and item.get("model"):
+                        cleaned.append(item["model"])
+                combos[name] = cleaned
+            except Exception:
+                pass
+
+        try:
+            row = conn.execute("SELECT value FROM settings LIMIT 1").fetchone()
+            if row:
+                st = json.loads(row[0])
+                if st.get("cavemanEnabled"):
+                    router_overhead += 450
+                if st.get("ponytailEnabled"):
+                    router_overhead += 350
+                if st.get("reaAllowEnabled"):
+                    router_overhead += 100
+        except Exception:
+            router_overhead = 900
+
+        nodes = {}
+        for nid, ntype, nname, ndata in conn.execute(
+            "SELECT id, type, name, data FROM providerNodes"
+        ).fetchall():
+            try:
+                info = json.loads(ndata)
+                nodes[nid] = {
+                    "id": nid,
+                    "type": ntype,
+                    "name": nname,
+                    "prefix": info.get("prefix", ""),
+                    "base_url": (info.get("baseUrl") or "").rstrip("/"),
+                    "api_type": info.get("apiType", "chat"),
+                }
+            except Exception:
+                pass
+
+        for pid, is_active, pdata in conn.execute(
+            "SELECT provider, isActive, data FROM providerConnections ORDER BY isActive DESC, priority ASC"
+        ).fetchall():
+            if pid not in nodes:
+                continue
+            node = nodes[pid]
+            prefix = node.get("prefix")
+            if not prefix or prefix in prefix_map:
+                continue
+            try:
+                pdata_obj = json.loads(pdata)
+                key = pdata_obj.get("apiKey") or pdata_obj.get("accessToken")
+            except Exception:
+                key = None
+            if key and node["base_url"] and node["api_type"] == "chat":
+                prefix_map[prefix] = {
+                    "node_name": node["name"],
+                    "base_url": node["base_url"],
+                    "api_key": key,
+                    "active": bool(is_active),
+                }
+
+        if not ROUTER_KEY:
+            try:
+                krow = conn.execute("SELECT key FROM apiKeys WHERE key IS NOT NULL AND key != '' LIMIT 1").fetchone()
+                if krow:
+                    ROUTER_KEY = krow[0]
+            except Exception:
+                pass
+        conn.close()
+    except Exception:
+        pass
+    return combos, prefix_map, router_overhead
+
+
+def parse_json_or_sse(raw):
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("{"):
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(text)
+            return obj
+        except Exception:
+            pass
+
+    content = []
+    reasoning = []
+    tool_calls_by_idx = {}
+    model = None
+    usage = None
+    resp_id = None
+    finish_reason = None
+    top_keys = set()
+
+    chunks = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "data: " in line and line.count("data: ") > 1:
+            for part in line.split("data: "):
+                part = part.strip()
+                if part:
+                    chunks.append("data: " + part)
+        else:
+            chunks.append(line)
+
+    for line in chunks:
+        if not line.startswith("data:") or line == "data: [DONE]":
+            continue
+        try:
+            obj = json.loads(line[5:].strip())
+        except Exception:
+            continue
+        top_keys.update(obj.keys())
+        model = model or obj.get("model")
+        resp_id = resp_id or obj.get("id")
+        if obj.get("usage"):
+            usage = obj["usage"]
+        choices = obj.get("choices") or []
+        if choices:
+            ch = choices[0]
+            if ch.get("finish_reason"):
+                finish_reason = ch["finish_reason"]
+            delta = ch.get("delta") or ch.get("message") or {}
+            if delta.get("content"):
+                content.append(delta["content"])
+            if delta.get("reasoning_content"):
+                reasoning.append(delta["reasoning_content"])
+            elif delta.get("reasoning"):
+                reasoning.append(delta["reasoning"])
+            for tc in (delta.get("tool_calls") or []):
+                idx = tc.get("index", 0)
+                cur = tool_calls_by_idx.setdefault(
+                    idx, {"id": tc.get("id", ""), "type": "function", "function": {"name": "", "arguments": ""}}
+                )
+                if tc.get("id"):
+                    cur["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    cur["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    cur["function"]["arguments"] += fn["arguments"]
+
+    if content or reasoning or tool_calls_by_idx or model:
+        msg = {
+            "role": "assistant",
+            "content": "".join(content),
+            "reasoning_content": "".join(reasoning),
+        }
+        if tool_calls_by_idx:
+            msg["tool_calls"] = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
+        out = {
+            "id": resp_id,
+            "model": model,
+            "choices": [{"message": msg, "finish_reason": finish_reason}],
+            "usage": usage or {},
+        }
+        for k in ("routed_experts", "kv_transfer_params", "ec_transfer_params", "prompt_token_ids", "system_fingerprint"):
+            if k in top_keys:
+                out[k] = None
+        return out
+    return None
+
+
+def http_get_models(url, api_key, timeout=8):
+    cache_key = (url.rstrip("/"), api_key)
+    if cache_key in _MODELS_CACHE:
+        return _MODELS_CACHE[cache_key]
+
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/models",
+        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "curl/8.0"},
+    )
+    info = {"ok": False, "status": 0, "count": 0, "models": {}}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            info["status"] = resp.status
+            if resp.status == 200:
+                raw = resp.read().decode("utf-8", "ignore")
+                data = json.loads(raw)
+                items = data.get("data") or []
+                info["ok"] = True
+                info["count"] = len(items)
+                for item in items:
+                    if isinstance(item, dict) and item.get("id"):
+                        info["models"][item["id"]] = item
+    except urllib.error.HTTPError as e:
+        info["status"] = e.code
+    except Exception:
+        pass
+    _MODELS_CACHE[cache_key] = info
+    return info
+
+
+def http_post_json(url, api_key, payload, timeout=60, stream_fallback=True):
+    def _do(body_obj):
+        req = urllib.request.Request(
+            f"{url.rstrip('/')}/chat/completions",
+            data=json.dumps(body_obj).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": "curl/8.0",
+            },
+        )
+        t0 = time.time()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", "ignore")
+                elapsed = time.time() - t0
+                hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                data = parse_json_or_sse(raw)
+                return resp.status, hdrs, data, raw, elapsed
+        except urllib.error.HTTPError as e:
+            elapsed = time.time() - t0
+            hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+            raw = e.read().decode("utf-8", "ignore")
+            return e.code, hdrs, None, raw, elapsed
+        except Exception as e:
+            return 0, {}, None, str(e), time.time() - t0
+
+    st, hdrs, data, raw, elapsed = _do(payload)
+    if stream_fallback and st == 0 and "timed out" in raw.lower() and not payload.get("stream"):
+        stream_payload = dict(payload)
+        stream_payload["stream"] = True
+        st2, hdrs2, data2, raw2, elapsed2 = _do(stream_payload)
+        if st2 == 200 and data2:
+            hdrs2["x-cekmodel-stream-fallback"] = "true"
+            return st2, hdrs2, data2, raw2, elapsed2
+    return st, hdrs, data, raw, elapsed
+
+
+def classify_host(url):
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return "Local Router (9Router)", True, None
+    if host in OFFICIAL_HOSTS:
+        label, fam = OFFICIAL_HOSTS[host]
+        return label, True, fam
+    return f"3rd-Party Proxy ({host or '?'})", False, None
+
+
+def detect_usage_signature(usage):
+    """Returns (label, vendor_hint_or_none, strong_telemetry_bool)."""
+    if not isinstance(usage, dict) or not usage:
+        return "Tidak ada field usage", None, False
+    if "prompt_cache_hit_tokens" in usage or "prompt_cache_miss_tokens" in usage:
+        return "DeepSeek API (native prompt_cache_hit/miss_tokens)", "deepseek", True
+    if "quota" in usage and isinstance(usage["quota"], dict):
+        q = usage["quota"]
+        return f"CodeBuddy ({q.get('model')}, {q.get('percent')}%)", None, False
+    p_det = usage.get("prompt_tokens_details") or {}
+    c_det = usage.get("completion_tokens_details") or {}
+    if "cache_write_tokens" in p_det or "cache_creation_input_tokens" in usage:
+        if "reasoning_tokens" in c_det or "accepted_prediction_tokens" in c_det:
+            return "Bridged OpenAI/Anthropic (cache_write + reasoning_tokens)", "gpt", True
+        return "Anthropic/Bridged (cache_write_tokens)", "claude", True
+    if "cache_read_input_tokens" in usage:
+        return "Anthropic/Normalized (cache_read_input_tokens)", "claude", True
+    if "accepted_prediction_tokens" in c_det or "rejected_prediction_tokens" in c_det:
+        return "OpenAI detailed usage (prediction + reasoning_tokens)", "gpt", True
+    if "reasoning_tokens" in c_det or "cached_tokens" in p_det:
+        return "OpenAI-style details (cached/reasoning_tokens)", None, False
+    return "Standard OpenAI usage (generic / dinormalisasi)", None, False
+
+
+def detect_engine_fingerprint(d, hdrs):
+    """Returns (label, engine_tags_list)."""
+    if not isinstance(d, dict):
+        return "unknown", []
+    tags = []
+    rid = str(d.get("id") or "")
+    if any(k in d for k in ("routed_experts", "kv_transfer_params", "ec_transfer_params", "prompt_token_ids")):
+        tags.append("vLLM/SGLang")
+    if d.get("system_fingerprint"):
+        tags.append(f"fp:{d['system_fingerprint']}")
+    if rid.startswith("chatcmpl-gw-"):
+        tags.append("NekoRouter/GW")
+    elif rid.startswith("msg_"):
+        tags.append("Anthropic-ID")
+    elif rid.startswith("gen-"):
+        tags.append("OpenRouter-ID")
+    if hdrs.get("x-coarena-model"):
+        tags.append("Coarena")
+    if hdrs.get("x-bridged"):
+        tags.append(f"x-bridged={hdrs['x-bridged']}")
+    if hdrs.get("server"):
+        tags.append(hdrs["server"])
+    if hdrs.get("x-cekmodel-stream-fallback"):
+        tags.append("stream-fallback")
+    return (", ".join(tags) if tags else "Generic (tanpa header khas)"), tags
+
+
+def normalize_model_base(name):
+    if not name:
+        return ""
+    s = name.strip().lower()
+    # Strip vendor or node prefix (e.g. "5/", "S2/", "deepseek/", "openai/")
+    s = s.split("/")[-1]
+    s = s.split(":")[0]
+    s = s.replace(".", "-")
+    for suffix in ("-stable", "-free", "-latest", "-preview", "-exp"):
+        if s.endswith(suffix):
+            s = s[: -len(suffix)]
+    return s
+
+
+def expected_family(model_name):
+    low = (model_name or "").lower()
+    for fam in ("deepseek", "claude", "gpt", "gemini", "qwen", "llama", "kimi", "glm", "grok", "mistral"):
+        if fam in low:
+            return fam
+    return None
+
+
+def detect_claimed_family(text):
+    low = (text or "").lower()
+    checks = [
+        ("gpt", ("openai", "gpt-3", "gpt-4", "gpt-5", "gpt-6", "chatgpt")),
+        ("claude", ("anthropic", "claude")),
+        ("deepseek", ("deepseek",)),
+        ("gemini", ("google", "gemini")),
+        ("qwen", ("alibaba", "qwen")),
+        ("kimi", ("moonshot", "kimi")),
+        ("glm", ("zhipu", "z.ai", "glm-")),
+        ("grok", ("xai", "grok")),
+        ("llama", ("meta ai", "llama")),
+        ("mistral", ("mistral",)),
+    ]
+    for fam, needles in checks:
+        if any(n in low for n in needles):
+            return fam
+    return None
+
+
+def compare_model_names(requested, returned):
+    """Returns ('match'|'downgrade'|'mismatch', detail)."""
+    if not returned or returned == "?":
+        return "unknown", "field model kosong"
+    req_base = normalize_model_base(requested)
+    ret_base = normalize_model_base(returned)
+    if req_base == ret_base:
+        return "match", "cocok persis"
+
+    req_fam = expected_family(requested)
+    ret_fam = expected_family(returned)
+    if req_fam and ret_fam and req_fam != ret_fam:
+        return "mismatch", f"keluarga berubah ({req_fam} → {ret_fam})"
+
+    # Detect tier downgrades
+    tier_downgrades = (
+        ("-opus", ("-sonnet", "-haiku", "-fable")),
+        ("-sonnet", ("-haiku",)),
+        ("-pro", ("-flash", "-lite", "-mini", "-nano", "-air")),
+        ("-max", ("-plus", "-flash", "-turbo", "-mini", "-lite")),
+        ("-ultra", ("-pro", "-flash", "-mini", "-lite")),
+    )
+    for high_tier, lower_tiers in tier_downgrades:
+        if high_tier in req_base and any(lt in ret_base for lt in lower_tiers):
+            return "downgrade", f"downgrade tier ({requested} → {returned})"
+
+    generic_small = ("-nano", "-mini", "-lite", "-8b", "-7b", "-3b", "-1b", "-haiku", "-small")
+    for dg in generic_small:
+        if dg in ret_base and dg not in req_base:
+            return "downgrade", f"downgrade ukuran ({requested} → {returned})"
+
+    if req_base in ret_base or ret_base in req_base:
+        return "match", "cocok (varian/tanggal)"
+    return "mismatch", f"nama beda ({requested} → {returned})"
+
+
+def expects_multimodal(model_name):
+    low = (model_name or "").lower()
+    return any(h in low for h in MULTIMODAL_EXPECTED_HINTS)
+
+
+def expects_reasoning(model_name):
+    low = (model_name or "").lower()
+    return any(h in low for h in REASONING_EXPECTED_HINTS)
+
+
+def probe_tools(url, key, send_model, timeout):
+    """Returns dict: {ok, strict, status, detail, elapsed, raw_err}"""
+    payload = {
+        "model": send_model,
+        "messages": [{
+            "role": "user",
+            "content": "Call the get_weather tool right now with city='Jakarta' and unit='celsius'. Do not reply with normal text.",
+        }],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                    },
+                    "required": ["city", "unit"],
+                },
+            },
+        }],
+        "reasoning_effort": "low",
+        "max_tokens": 350,
+    }
+    ttimeout = min(timeout, 25)
+    st, _, d, raw, dt = http_post_json(url, key, payload, timeout=ttimeout, stream_fallback=False)
+    if st == 400 and ("reasoning" in raw.lower() or "effort" in raw.lower()):
+        payload.pop("reasoning_effort", None)
+        st, _, d, raw, dt = http_post_json(url, key, payload, timeout=ttimeout, stream_fallback=False)
+
+    if st != 200 or not d:
+        return {
+            "state": "FAIL",
+            "elapsed": dt,
+            "summary": f"{RED}✗ GAGAL (HTTP {st}, {dt:.1f}s){RESET} → {raw[:90]}",
+            "plain": f"FAIL HTTP {st}",
+        }
+    msg = ((d.get("choices") or [{}])[0].get("message") or {})
+    tcs = msg.get("tool_calls") or []
+    if not tcs:
+        txt = (msg.get("content") or "").strip().replace("\n", " ")[:60]
+        return {
+            "state": "NO_CALL",
+            "elapsed": dt,
+            "summary": f"{YELLOW}✗ TIDAK TRIGGER tool_calls{RESET} ({dt:.1f}s, teks: \"{txt}\")",
+            "plain": "NO_TOOL_CALL",
+        }
+    fn = tcs[0].get("function") or {}
+    fn_name = fn.get("name") or "?"
+    raw_args = fn.get("arguments")
+    try:
+        parsed_args = raw_args if isinstance(raw_args, dict) else json.loads(raw_args or "{}")
+    except Exception:
+        return {
+            "state": "BAD_ARGS",
+            "elapsed": dt,
+            "summary": f"{RED}✗ ARGUMEN JSON RUSAK{RESET} ({fn_name}, {dt:.1f}s, raw: {str(raw_args)[:50]})",
+            "plain": "BAD_JSON_ARGS",
+        }
+
+    city = str(parsed_args.get("city", "")).lower()
+    unit = str(parsed_args.get("unit", "")).lower()
+    if fn_name == "get_weather" and "jakarta" in city and ("celsius" in unit or unit == "c"):
+        arg_str = json.dumps(parsed_args, ensure_ascii=False)
+        return {
+            "state": "OK",
+            "elapsed": dt,
+            "summary": f"{GREEN}✓ VALID{RESET} ({fn_name}{arg_str}, {dt:.1f}s)",
+            "plain": f"OK {fn_name}{arg_str}",
+        }
+    arg_str = json.dumps(parsed_args, ensure_ascii=False)
+    return {
+        "state": "PARTIAL",
+        "elapsed": dt,
+        "summary": f"{YELLOW}~ TRIGGER TAPI ARGUMEN KURANG PAS{RESET} ({fn_name}{arg_str}, {dt:.1f}s)",
+        "plain": f"PARTIAL {fn_name}{arg_str}",
+    }
+
+
+def probe_vision(url, key, send_model, timeout, meta=None):
+    """Returns dict: {state, summary, plain, lied}"""
+    caps = (meta or {}).get("capabilities") or {}
+    declared_vision = caps.get("vision")  # True, False, or None
+
+    if declared_vision is False:
+        return {
+            "state": "DECLARED_OFF",
+            "lied": False,
+            "summary": f"{DIM}⊘ Text-only (jujur: capabilities.vision=false di /models){RESET}",
+            "plain": "TEXT_ONLY_DECLARED",
+        }
+
+    payload = {
+        "model": send_model,
+        "messages": [{
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "What single solid color fills this 32x32 image? Reply with ONLY the color name in English."},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{RED_PNG_32_B64}"}},
+            ],
+        }],
+        "reasoning_effort": "low",
+        "max_tokens": 150,
+    }
+    vtimeout = min(timeout, 25)
+    st, _, d, raw, dt = http_post_json(url, key, payload, timeout=vtimeout, stream_fallback=False)
+    if st == 400 and ("reasoning" in raw.lower() or "effort" in raw.lower()):
+        payload.pop("reasoning_effort", None)
+        st, _, d, raw, dt = http_post_json(url, key, payload, timeout=vtimeout, stream_fallback=False)
+
+    if st != 200 or not d:
+        lied = declared_vision is True
+        if lied:
+            return {
+                "state": "LIED",
+                "lied": True,
+                "summary": f"{RED}✗ BOHONG (/models klaim vision=true tapi HTTP {st}, {dt:.1f}s){RESET}",
+                "plain": f"LIED_HTTP_{st}",
+            }
+        return {
+            "state": "REJECTED",
+            "lied": False,
+            "summary": f"{DIM}⊘ Ditolak / Text-only (HTTP {st}, {dt:.1f}s){RESET}",
+            "plain": f"REJECTED_HTTP_{st}",
+        }
+
+    msg = ((d.get("choices") or [{}])[0].get("message") or {})
+    ans = (msg.get("content") or "").strip().replace("\n", " ")
+    low = ans.lower()
+    if any(w in low for w in ("red", "crimson", "scarlet", "merah")):
+        return {
+            "state": "OK",
+            "lied": False,
+            "summary": f"{GREEN}✓ VALID (Multimodal){RESET} → \"{ans[:40]}\" ({dt:.1f}s)",
+            "plain": f"OK ({ans[:30]})",
+        }
+    refusal_hints = ("cannot see", "can't see", "unable to view", "no image", "text-only", "don't have access to images")
+    if any(h in low for h in refusal_hints) or not ans:
+        lied = declared_vision is True
+        tag = f"{RED}✗ BOHONG (klaim vision=true tapi tidak bisa lihat gambar){RESET}" if lied else f"{YELLOW}✗ GAMBAR DIABAIKAN / TEXT-ONLY{RESET}"
+        return {
+            "state": "LIED" if lied else "IGNORED",
+            "lied": lied,
+            "summary": f"{tag} → \"{ans[:55] or '(kosong)'}\" ({dt:.1f}s)",
+            "plain": f"IGNORED ({ans[:30]})",
+        }
+    return {
+        "state": "WRONG",
+        "lied": declared_vision is True,
+        "summary": f"{RED}✗ SALAH BACA GAMBAR (seharusnya red){RESET} → \"{ans[:50]}\" ({dt:.1f}s)",
+        "plain": f"WRONG ({ans[:30]})",
+    }
+
+
+def evaluate_math_answer(ans_text):
+    """Expected answer for (47 * 38) - (19 * 27) = 1786 - 513 = 1273."""
+    clean = (ans_text or "").strip()
+    if not clean:
+        return "EMPTY", "kosong (terpotong di thinking)"
+    norm = clean.replace(",", "").replace(".", "").strip()
+    if norm == "1273":
+        return "EXACT", "1273 (patuh format)"
+    nums = re.findall(r"-?\d[\d,]*", clean)
+    norm_nums = [n.replace(",", "") for n in nums]
+    if "1273" in norm_nums:
+        return "CORRECT_VERBOSE", f"1273 (tapi bertele-tele: \"{clean[:45]}\")"
+    return "WRONG", f"SALAH (jawab: \"{clean[:50]}\", seharusnya 1273)"
+
+
+def print_box_title(title):
+    width = max(72, len(title) + 4)
+    print(f"\n{BOLD}{CYAN}╭{'─' * width}╮{RESET}")
+    print(f"{BOLD}{CYAN}│ {title.ljust(width - 2)} │{RESET}")
+    print(f"{BOLD}{CYAN}╰{'─' * width}╯{RESET}")
+
+
+def print_verdict_box(color, badge_text):
+    width = max(70, len(badge_text) + 4)
+    label = " VERDICT "
+    bar = "─" * max(2, width - len(label) - 1)
+    print(f"  {color}┌─{label}{bar}┐{RESET}")
+    print(f"  {color}│ {BOLD}{badge_text.ljust(width - 2)}{RESET}{color} │{RESET}")
+    print(f"  {color}└{'─' * width}┘{RESET}")
+
+
+def audit_single_model(
+    target,
+    prefix_map,
+    router_overhead=900,
+    force_router=False,
+    custom_url=None,
+    custom_key=None,
+    timeout=60,
+    deep=True,
+    json_mode=False,
+):
+    mode_label = "Via 9Router"
+    url = ROUTER_URL
+    key = ROUTER_KEY
+    send_model = target
+    expected_overhead = router_overhead
+    disabled_in_router = False
+
+    if custom_url:
+        url = custom_url.rstrip("/")
+        key = custom_key or ""
+        mode_label = f"Direct Custom"
+        expected_overhead = 0
+    elif not force_router and "/" in target:
+        prefix, rest = target.split("/", 1)
+        if prefix in prefix_map:
+            info = prefix_map[prefix]
+            url = info["base_url"]
+            key = info["api_key"]
+            send_model = rest
+            disabled_in_router = not info["active"]
+            mode_label = f"Direct Upstream [{info['node_name']}]"
+            expected_overhead = 0
+
+    host_label, is_official_or_trusted, official_fam = classify_host(url)
+
+    # Probe 0: /models metadata
+    models_info = http_get_models(url, key)
+    meta = models_info["models"].get(send_model)
+    if not meta and target in models_info["models"]:
+        meta = models_info["models"].get(target)
+
+    # Probe 1: Identity, cutoff, headers, usage telemetry, speed, prompt bloat
+    p1_prompt = "State your exact model name, creator, and knowledge cutoff month/year in 2 short sentences."
+    p1 = {
+        "model": send_model,
+        "messages": [{"role": "user", "content": p1_prompt}],
+        "reasoning_effort": "low",
+        "max_tokens": 600,
+    }
+    st1, hdr1, d1, raw1, t1 = http_post_json(url, key, p1, timeout=timeout)
+    if st1 == 400 and ("reasoning" in raw1.lower() or "effort" in raw1.lower()):
+        p1.pop("reasoning_effort", None)
+        st1, hdr1, d1, raw1, t1 = http_post_json(url, key, p1, timeout=timeout)
+
+    if st1 != 200 or not d1 or ("error" in d1 and not d1.get("choices")):
+        res_obj = {
+            "target": target,
+            "url": url,
+            "send_model": send_model,
+            "status_tag": "OFFLINE",
+            "http_status": st1,
+            "latency": round(t1, 2),
+            "error": raw1[:240],
+        }
+        if not json_mode:
+            print_box_title(f"AUDIT: {target}")
+            state_str = f" {YELLOW}[DISABLED di 9Router]{RESET}" if disabled_in_router else ""
+            print(f"  Endpoint     : {mode_label} → {url} ({host_label}){state_str}")
+            print(f"  Model Kirim  : {send_model}")
+            print(f"  {RED}✗ HTTP {st1}{RESET} ({t1:.2f}s) → {raw1[:240]}")
+            print_verdict_box(RED, "GAGAL / OFFLINE")
+        return res_obj
+
+    ch1 = (d1.get("choices") or [{}])[0]
+    msg1 = ch1.get("message") or {}
+    content1 = (msg1.get("content") or "").strip()
+    reasoning1 = (msg1.get("reasoning_content") or msg1.get("reasoning") or "").strip()
+    display_content1 = content1 if content1 else (f"[reasoning only] {reasoning1}" if reasoning1 else "(kosong)")
+    ret_model1 = d1.get("model") or hdr1.get("x-coarena-model") or "?"
+    usage1 = d1.get("usage") or {}
+    ptok = usage1.get("prompt_tokens", 0)
+    ctok = usage1.get("completion_tokens", 0)
+    tps = (ctok / t1) if (ctok > 0 and t1 > 0.05) else 0.0
+
+    # Probe 2: Multi-step Arithmetic + Reasoning (47 * 38 - 19 * 27 = 1273)
+    p2 = {
+        "model": send_model,
+        "messages": [{"role": "user", "content": "Compute (47 * 38) - (19 * 27). Reply with ONLY the final integer."}],
+        "reasoning_effort": "xhigh",
+        "max_tokens": 700,
+    }
+    st2, hdr2, d2, raw2, t2 = http_post_json(url, key, p2, timeout=timeout)
+    thinking_unsupported = False
+    if st2 == 400:
+        low_err = raw2.lower()
+        if "thinking must be boolean" in low_err or ("thinking" in low_err and "boolean" in low_err):
+            p2.pop("reasoning_effort", None)
+            p2["thinking"] = True
+            st2, hdr2, d2, raw2, t2 = http_post_json(url, key, p2, timeout=timeout)
+        elif "reasoning" in low_err or "effort" in low_err:
+            thinking_unsupported = True
+            p2.pop("reasoning_effort", None)
+            st2, hdr2, d2, raw2, t2 = http_post_json(url, key, p2, timeout=timeout)
+
+    r_text = ""
+    r_tokens = 0
+    ans2 = ""
+    ret_model2 = None
+    math_state, math_detail = "FAILED", f"HTTP {st2}"
+    if st2 == 200 and d2:
+        ret_model2 = d2.get("model") or hdr2.get("x-coarena-model")
+        msg2 = ((d2.get("choices") or [{}])[0].get("message") or {})
+        r_text = (msg2.get("reasoning_content") or msg2.get("reasoning") or "").strip()
+        ans2 = (msg2.get("content") or "").strip()
+        u2 = d2.get("usage") or {}
+        r_tokens = (
+            u2.get("completion_thinking_tokens")
+            or (u2.get("completion_tokens_details") or {}).get("reasoning_tokens")
+            or 0
+        )
+        math_state, math_detail = evaluate_math_answer(ans2)
+
+    # Probe 3 & 4 (deep mode)
+    tool_res = probe_tools(url, key, send_model, timeout) if deep else None
+    vision_res = probe_vision(url, key, send_model, timeout, meta) if deep else None
+
+    # --- Forensic Analysis ---
+    usage_sig, usage_vendor, strong_usage = detect_usage_signature(usage1)
+    engine_sig, engine_tags = detect_engine_fingerprint(d1, hdr1)
+    req_fam = expected_family(send_model)
+    claimed_fam = detect_claimed_family(content1)
+
+    critical_issues = []   # Hard proof of substitution, downgrade, or lie
+    masking_issues = []    # Hidden prompt bloat or wrapper
+    warnings = []          # Real capability failures or suspicious anomalies
+    proofs = []            # Positive forensic evidence
+    notes = []             # Neutral/informational notes
+
+    # 1. Header substitution / model name mismatch
+    sub_from = hdr1.get("x-coarena-substituted-from")
+    sub_to = hdr1.get("x-coarena-substituted-to")
+    sub_reason = hdr1.get("x-coarena-substitution-reason")
+    if sub_to:
+        critical_issues.append(f"SUBSTITUSI HEADER: {sub_from} → {sub_to} ({sub_reason})")
+    else:
+        cmp_state, cmp_detail = compare_model_names(send_model, ret_model1)
+        if cmp_state in ("downgrade", "mismatch"):
+            critical_issues.append(f"MODEL BERUBAH/DOWNGRADE: {cmp_detail}")
+        elif cmp_state == "match":
+            proofs.append(f"Model balikan konsisten ({ret_model1})")
+
+    # 2. Drift between Probe 1 & Probe 2
+    if ret_model2 and ret_model1 != "?" and ret_model2 != ret_model1:
+        b1 = normalize_model_base(ret_model1)
+        b2 = normalize_model_base(ret_model2)
+        if b1 != b2:
+            critical_issues.append(f"MODEL BERUBAH ANTAR REQUEST: Probe 1='{ret_model1}', Probe 2='{ret_model2}'")
+        else:
+            notes.append(f"Load-balanced pool (model sama, beda node): {ret_model1} ↔ {ret_model2}")
+
+    # 3. Hidden system prompt / token bloat
+    # Expected baseline for p1_prompt (~22-35 tok) + router overhead
+    baseline = expected_overhead + 30
+    bloat = ptok - expected_overhead
+    if ptok > 0:
+        if bloat > 300:
+            masking_issues.append(f"HIDDEN SYSTEM PROMPT BESAR: prompt_tokens={ptok} (injeksi ~{bloat} token di server)")
+        elif bloat > 120:
+            warnings.append(f"Ada wrapper/system prompt tambahan: prompt_tokens={ptok} (selisih ~+{ptok - baseline} tok)")
+        else:
+            proofs.append(f"Prompt tokens bersih ({ptok} tok, tanpa injeksi hidden prompt)")
+    else:
+        warnings.append("Server tidak melaporkan prompt_tokens (usage kosong/dihapus)")
+
+    if hdr1.get("x-bridged"):
+        masking_issues.append(f"Header bridge/wrapper terdeteksi: x-bridged={hdr1.get('x-bridged')}")
+
+    # 4. Engine & usage telemetry proof
+    has_strong_telemetry = False
+    if is_official_or_trusted and official_fam and (not req_fam or official_fam == req_fam):
+        has_strong_telemetry = True
+        proofs.append(f"Endpoint resmi vendor ({host_label})")
+    if strong_usage:
+        if usage_vendor and req_fam and usage_vendor != req_fam and not ("Bridged" in usage_sig):
+            warnings.append(f"Usage signature cocok vendor '{usage_vendor}', padahal minta '{req_fam}' ({usage_sig})")
+        else:
+            has_strong_telemetry = True
+            proofs.append(f"Telemetri usage native cocok: {usage_sig}")
+    if "vLLM/SGLang" in engine_tags and req_fam in ("deepseek", "qwen", "llama", "kimi", "glm", "mistral"):
+        has_strong_telemetry = True
+        proofs.append("Engine open-weight asli terdeteksi (vLLM/SGLang: routed_experts/kv_transfer_params)")
+    elif "Anthropic-ID" in engine_tags and req_fam == "claude":
+        has_strong_telemetry = True
+        proofs.append("Format ID respons native Anthropic (msg_...)")
+
+    # 5. Math / Logic verification
+    if math_state in ("EXACT", "CORRECT_VERBOSE"):
+        proofs.append(f"Tes logika (47×38-19×27=1273) BENAR")
+    elif math_state == "WRONG":
+        warnings.append(f"Tes logika {math_detail}")
+    elif math_state == "EMPTY":
+        warnings.append("Tes logika tidak menghasilkan jawaban akhir (habis di thinking/kosong)")
+    else:
+        warnings.append(f"Tes logika gagal dijalankan (HTTP {st2})")
+
+    # 6. Reasoning expectation check
+    if st2 == 200 and d2:
+        if r_text:
+            proofs.append("Thinking/reasoning aktif dan transparan")
+        elif r_tokens > 0:
+            notes.append(f"Thinking aktif ({r_tokens} reasoning_tokens) tapi teks reasoning disembunyikan server")
+        elif expects_reasoning(send_model):
+            warnings.append(f"Model '{send_model}' seharusnya reasoning, tapi tidak ada reasoning_content/reasoning_tokens")
+
+    # 7. Tool Calling check
+    if tool_res:
+        if tool_res["state"] == "OK":
+            proofs.append("Tool calling valid (nama fungsi & argumen JSON tepat)")
+        elif tool_res["state"] == "PARTIAL":
+            warnings.append(f"Tool calling kurang presisi ({tool_res['plain']})")
+        else:
+            warnings.append(f"Tool calling gagal/tidak jalan ({tool_res['plain']})")
+
+    # 8. Vision check
+    if vision_res:
+        if vision_res["lied"]:
+            critical_issues.append(f"KLAIM VISION PALSU: /models bilang vision=true tapi gagal/bohong ({vision_res['plain']})")
+        elif vision_res["state"] == "OK":
+            proofs.append("Vision multimodal valid (berhasil kenali warna PNG 32×32)")
+        elif vision_res["state"] == "WRONG":
+            warnings.append(f"Vision menerima gambar tapi salah menjawab warna ({vision_res['plain']})")
+        elif vision_res["state"] in ("REJECTED", "IGNORED") and expects_multimodal(send_model):
+            warnings.append(f"Model keluarga '{send_model}' normalnya multimodal, tapi gambar ditolak/diabaikan proxy")
+
+    # 9. Self-ID mismatch (be smart & honest!)
+    if req_fam and claimed_fam and req_fam != claimed_fam:
+        if req_fam == "deepseek" and has_strong_telemetry:
+            notes.append(
+                f"Self-ID ngaku '{claimed_fam}' tanpa system prompt — halusinasi umum open-weight DeepSeek (telemetri backend tetap cocok DeepSeek)"
+            )
+        else:
+            warnings.append(
+                f"Self-ID mismatch: minta '{req_fam}', teks ngaku '{claimed_fam}' tanpa bukti telemetri kuat"
+            )
+
+    # 10. Catalog & privacy notes
+    if meta:
+        free_tier = meta.get("free_tier") or {}
+        if free_tier.get("mandatory_data_collection"):
+            notes.append("PRIVASI: mandatory_data_collection=true (prompt & jawaban dicatat provider)")
+        if meta.get("created") == 1626777600:
+            notes.append("Timestamp statis 1626777600 di /models (ciri gateway OneAPI/NewAPI)")
+    elif models_info["ok"]:
+        warnings.append(f"Model '{send_model}' tidak terdaftar di /models (total {models_info['count']} model)")
+
+    # --- Honest Verdict Classification ---
+    if critical_issues:
+        status_tag = "SUBSTITUSI"
+        verdict_color = RED
+        verdict_text = "PALSU / SUBSTITUSI / BOHONG"
+    elif masking_issues:
+        status_tag = "MASKING"
+        verdict_color = ORANGE
+        verdict_text = "MASKING / ADA HIDDEN PROMPT"
+    elif warnings:
+        status_tag = "WASPADA"
+        verdict_color = YELLOW
+        verdict_text = f"PERLU WASPADA ({len(warnings)} anomali / gagal tes)"
+    elif has_strong_telemetry:
+        status_tag = "ASLI"
+        verdict_color = GREEN
+        verdict_text = "TERVERIFIKASI ASLI (BUKTI KUAT)"
+    else:
+        status_tag = "LOLOS"
+        verdict_color = GREEN
+        verdict_text = "LOLOS AUDIT (PROXY NORMALIZED — TANPA BUKTI TELEMETRI KHAS)"
+
+    res_obj = {
+        "target": target,
+        "url": url,
+        "host": host_label,
+        "send_model": send_model,
+        "returned_model": ret_model1,
+        "returned_model_p2": ret_model2,
+        "status_tag": status_tag,
+        "verdict": verdict_text,
+        "latency_s": round(t1, 2),
+        "speed_tps": round(tps, 1),
+        "prompt_tokens": ptok,
+        "completion_tokens": ctok,
+        "usage_signature": usage_sig,
+        "engine": engine_sig,
+        "math": {"state": math_state, "detail": math_detail},
+        "thinking": {"active": bool(r_text or r_tokens > 0), "tokens": r_tokens, "chars": len(r_text)},
+        "tools": tool_res["plain"] if tool_res else "SKIPPED",
+        "vision": vision_res["plain"] if vision_res else "SKIPPED",
+        "critical": critical_issues,
+        "masking": masking_issues,
+        "warnings": warnings,
+        "proofs": proofs,
+        "notes": notes,
+    }
+
+    if json_mode:
+        return res_obj
+
+    # --- Neat Structured Output ---
+    print_box_title(f"AUDIT: {target}")
+    state_str = f" {YELLOW}[DISABLED di 9Router]{RESET}" if disabled_in_router else ""
+    print(f"  Endpoint     : {mode_label} → {url} {DIM}({host_label}){RESET}{state_str}")
+    print(f"  Model Kirim  : {send_model}")
+    pool_note = f" {DIM}(pool: {ret_model1} ↔ {ret_model2}){RESET}" if (ret_model2 and ret_model2 != ret_model1) else ""
+    print(f"  Model Balik  : {BOLD}{ret_model1}{RESET}{pool_note}")
+    if meta:
+        owned = meta.get("owned_by") or "?"
+        ctx = meta.get("context_length") or meta.get("context_window")
+        ctx_str = f"{ctx:,}" if isinstance(ctx, int) else (str(ctx) if ctx else "?")
+        vis_cap = (meta.get("capabilities") or {}).get("vision")
+        vis_str = f", vision={str(vis_cap).lower()}" if vis_cap is not None else ""
+        print(f"  Catalog      : Terdaftar (owned_by={owned}, ctx={ctx_str}{vis_str})")
+    elif models_info["ok"]:
+        print(f"  Catalog      : {YELLOW}Tidak ada di /models ({models_info['count']} item){RESET}")
+    else:
+        print(f"  Catalog      : {DIM}/models tidak dapat diakses (HTTP {models_info['status']}){RESET}")
+
+    print(f"\n  {BOLD}{BLUE}[1] TELEMETRI & PROTOKOL{RESET}")
+    speed_str = f" | ~{tps:.1f} tok/s (out: {ctok} tok)" if tps > 0 else (f" | out: {ctok} tok" if ctok > 0 else "")
+    print(f"      Latency / Speed : {t1:.2f}s (HTTP 200){speed_str}")
+    if ptok > 0:
+        diff = ptok - baseline
+        diff_badge = f"{GREEN}BERSIH{RESET}" if bloat <= 120 else (f"{YELLOW}WRAPPER (+{diff}){RESET}" if bloat <= 300 else f"{RED}BLOAT (+{bloat}){RESET}")
+        print(f"      Prompt Tokens   : {ptok} (baseline ~{baseline} → {diff_badge})")
+    else:
+        print(f"      Prompt Tokens   : {YELLOW}0 / tidak dilaporkan{RESET}")
+    print(f"      Usage Signature : {usage_sig}")
+    print(f"      Engine / Header : {engine_sig}")
+
+    print(f"\n  {BOLD}{BLUE}[2] KAPABILITAS & AKURASI{RESET}")
+    if math_state == "EXACT":
+        print(f"      Logika (1273)   : {GREEN}✓ BENAR{RESET} ({math_detail})")
+    elif math_state == "CORRECT_VERBOSE":
+        print(f"      Logika (1273)   : {YELLOW}~ BENAR TAPI KURANG PATUH{RESET} ({math_detail})")
+    elif math_state == "WRONG":
+        print(f"      Logika (1273)   : {RED}✗ {math_detail}{RESET}")
+    else:
+        print(f"      Logika (1273)   : {YELLOW}! {math_detail}{RESET}")
+
+    if st2 == 200 and d2:
+        if r_text:
+            tok_info = f"{r_tokens} tok" if r_tokens > 0 else f"{len(r_text)} chars"
+            preview = r_text.replace("\n", " ")[:90]
+            print(f"      Thinking        : {GREEN}✓ AKTIF & TRANSPARAN{RESET} ({tok_info}) → \"{preview}\"")
+        elif r_tokens > 0:
+            print(f"      Thinking        : {YELLOW}~ AKTIF TAPI DISEMBUNYIKAN{RESET} ({r_tokens} reasoning_tokens)")
+        elif thinking_unsupported:
+            print(f"      Thinking        : {DIM}⊘ Tidak didukung (non-thinking){RESET}")
+        else:
+            print(f"      Thinking        : {DIM}⊘ Tidak aktif / non-thinking{RESET}")
+    else:
+        print(f"      Thinking        : {YELLOW}✗ Probe gagal (HTTP {st2}){RESET} → {raw2[:100]}")
+
+    if deep:
+        print(f"      Tool Calling    : {tool_res['summary']}")
+        print(f"      Vision (32×32)  : {vision_res['summary']}")
+    else:
+        print(f"      Tool & Vision   : {DIM}Dilewati (--fast / mode combo, tambah --deep untuk cek){RESET}")
+
+    print(f"\n  {BOLD}{BLUE}[3] IDENTITAS & PRIVASI{RESET}")
+    print(f"      Jawaban Self-ID : {display_content1.replace(chr(10), ' ')[:190]}")
+    priv = "mandatory_data_collection=true" if ((meta or {}).get("free_tier") or {}).get("mandatory_data_collection") else "Tidak ada flag data_collection khusus di /models"
+    priv_col = YELLOW if "true" in priv else DIM
+    print(f"      Privasi         : {priv_col}{priv}{RESET}")
+
+    print()
+    print_verdict_box(verdict_color, verdict_text)
+
+    if critical_issues:
+        print(f"  {RED}{BOLD}Masalah Kritis (Bukti Palsu/Substitusi):{RESET}")
+        for x in critical_issues:
+            print(f"    {RED}✗ {x}{RESET}")
+    if masking_issues:
+        print(f"  {ORANGE}{BOLD}Indikasi Masking / Hidden Prompt:{RESET}")
+        for x in masking_issues:
+            print(f"    {ORANGE}! {x}{RESET}")
+    if warnings:
+        print(f"  {YELLOW}{BOLD}Anomali / Perlu Waspada:{RESET}")
+        for x in warnings:
+            print(f"    {YELLOW}! {x}{RESET}")
+    if proofs:
+        print(f"  {GREEN}{BOLD}Bukti Positif:{RESET}")
+        for x in proofs:
+            print(f"    {GREEN}+ {x}{RESET}")
+    if notes:
+        print(f"  {CYAN}{BOLD}Catatan:{RESET}")
+        for x in notes:
+            print(f"    {CYAN}* {x}{RESET}")
+
+    return res_obj
+
+
+def print_combo_summary(combo_name, results):
+    print_box_title(f"REKAP COMBO: {combo_name} ({len(results)} model)")
+    badge_styles = {
+        "ASLI": (GREEN, "ASLI"),
+        "LOLOS": (GREEN, "LOLOS"),
+        "WASPADA": (YELLOW, "WASPADA"),
+        "MASKING": (ORANGE, "MASKING"),
+        "SUBSTITUSI": (RED, "PALSU/SUB"),
+        "OFFLINE": (DIM, "OFFLINE"),
+    }
+    print(f"  {'MODEL':<42} {'VERDICT':<11} {'LAT':>6} {'PTOK':>6} {'MATH':<7}")
+    print(f"  {'─' * 76}")
+    counts = {k: 0 for k in badge_styles}
+    for r in results:
+        tag = r["status_tag"]
+        counts[tag] = counts.get(tag, 0) + 1
+        mname = r["target"][:41]
+        col, lbl = badge_styles.get(tag, ("", tag))
+        badge = f"{col}{lbl:<11}{RESET}"
+        lat = f"{r.get('latency_s', r.get('latency', 0)):.1f}s"
+        ptok = str(r.get("prompt_tokens", "-"))
+        math_s = (r.get("math") or {}).get("state", "-")[:6]
+        print(f"  {mname:<42} {badge} {lat:>6} {ptok:>6} {math_s:<7}")
+    print(f"  {'─' * 76}")
+    print(
+        f"  {GREEN}ASLI: {counts['ASLI']}{RESET} | "
+        f"{GREEN}LOLOS: {counts['LOLOS']}{RESET} | "
+        f"{YELLOW}WASPADA: {counts['WASPADA']}{RESET} | "
+        f"{ORANGE}MASKING: {counts['MASKING']}{RESET} | "
+        f"{RED}PALSU/SUB: {counts['SUBSTITUSI']}{RESET} | "
+        f"{DIM}OFFLINE: {counts['OFFLINE']}{RESET}"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Audit forensik keaslian model & provider di 9Router")
+    parser.add_argument("target", help="Nama model (mis. bbb/deepseek-v4.1-flash-1017-stable) atau nama combo (mis. Mectov)")
+    parser.add_argument("--via-router", action="store_true", help="Paksa request lewat 9Router lokal, bukan upstream langsung")
+    parser.add_argument("--url", help="Base URL endpoint custom (mis. https://ai.kryzen.site/v1)")
+    parser.add_argument("--key", help="API key untuk endpoint custom")
+    parser.add_argument("--limit", type=int, default=0, help="Batasi jumlah model saat cek combo (mis. --limit 5)")
+    parser.add_argument("--timeout", type=int, default=60, help="Timeout per request dalam detik (default: 60)")
+    parser.add_argument("--json", action="store_true", help="Output hasil audit dalam format JSON")
+    mode_grp = parser.add_mutually_exclusive_group()
+    mode_grp.add_argument("--deep", action="store_true", help="Paksa cek tool calling & vision (default ON untuk 1 model)")
+    mode_grp.add_argument("--fast", action="store_true", help="Skip cek tool calling & vision (default untuk combo)")
+    args = parser.parse_args()
+
+    combos, prefix_map, router_overhead = load_db_context()
+
+    if not args.url and args.target in combos:
+        models = combos[args.target]
+        if args.limit > 0:
+            models = models[:args.limit]
+        deep = True if args.deep else False
+        if not args.json:
+            print(f"{BOLD}Combo '{args.target}' ditemukan ({len(models)} model){RESET}")
+        results = []
+        for m in models:
+            res = audit_single_model(
+                m,
+                prefix_map,
+                router_overhead=router_overhead,
+                force_router=args.via_router,
+                timeout=args.timeout,
+                deep=deep,
+                json_mode=args.json,
+            )
+            results.append(res)
+        if args.json:
+            print(json.dumps({"combo": args.target, "results": results}, indent=2, ensure_ascii=False))
+        else:
+            print_combo_summary(args.target, results)
+    else:
+        deep = False if args.fast else True
+        res = audit_single_model(
+            args.target,
+            prefix_map,
+            router_overhead=router_overhead,
+            force_router=args.via_router,
+            custom_url=args.url,
+            custom_key=args.key,
+            timeout=args.timeout,
+            deep=deep,
+            json_mode=args.json,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
