@@ -11,6 +11,8 @@ Usage:
   cek-model --via-router <provider/model>   Paksa lewat 9Router (http://127.0.0.1:20128/v1)
   cek-model --url <URL> --key <KEY> <model> Cek endpoint custom langsung sebelum masuk 9Router
   cek-model --json <target>                 Output terstruktur JSON
+  cek-model --update                        Update cek-model otomatis ke versi terbaru dari GitHub
+  cek-model --version                       Tampilkan versi cek-model
 """
 import argparse
 import base64
@@ -21,6 +23,7 @@ import os
 import re
 import sqlite3
 import struct
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +31,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+
+VERSION = "1.2.0"
+RAW_UPDATE_URL = "https://raw.githubusercontent.com/MAliffadlan/cek-model/main/cek-model"
 
 ROUTER_URL = os.environ.get("ROUTER_URL", "http://127.0.0.1:20128/v1")
 ROUTER_KEY = os.environ.get("ROUTER_KEY", "")
@@ -1317,9 +1323,178 @@ def print_summary_table(title, results, col1_header="MODEL"):
     )
 
 
+def _extract_version(src_text):
+    m = re.search(r'^VERSION\s*=\s*["\']([^"\']+)["\']', src_text or "", re.M)
+    return m.group(1) if m else None
+
+
+def self_update(json_mode=False):
+    script_path = os.path.realpath(__file__)
+    script_dir = os.path.dirname(script_path)
+    git_dir = os.path.join(script_dir, ".git")
+
+    use_git = False
+    if os.path.exists(git_dir):
+        try:
+            rem = subprocess.run(
+                ["git", "-C", script_dir, "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if rem.returncode == 0 and "cek-model" in (rem.stdout or "").lower():
+                use_git = True
+        except (FileNotFoundError, subprocess.SubprocessError):
+            use_git = False
+
+    if use_git:
+        if not json_mode:
+            print(f"{CYAN}→ Mengecek update via Git ({script_dir})...{RESET}")
+        try:
+            proc = subprocess.run(
+                ["git", "-C", script_dir, "pull", "--ff-only"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except subprocess.SubprocessError as e:
+            if json_mode:
+                print(json.dumps({"ok": False, "mode": "git", "error": str(e)}))
+            else:
+                print(f"{RED}✗ Gagal menjalankan git pull: {e}{RESET}", file=sys.stderr)
+            sys.exit(1)
+
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "git pull failed").strip()
+            if json_mode:
+                print(json.dumps({"ok": False, "mode": "git", "error": err_msg}))
+            else:
+                print(f"{RED}✗ Gagal update via git:{RESET} {err_msg}", file=sys.stderr)
+                print(f"  {DIM}Cek perubahan lokal dengan: git -C {script_dir} status{RESET}", file=sys.stderr)
+            sys.exit(1)
+
+        try:
+            with open(script_path, "r", encoding="utf-8") as f:
+                new_ver = _extract_version(f.read()) or VERSION
+        except OSError:
+            new_ver = VERSION
+
+        already = "already up to date" in (proc.stdout or "").lower() and new_ver == VERSION
+        if json_mode:
+            print(json.dumps({
+                "ok": True,
+                "mode": "git",
+                "updated": not already,
+                "old_version": VERSION,
+                "new_version": new_ver,
+                "path": script_path,
+            }))
+        elif already:
+            print(f"{GREEN}✓ cek-model sudah versi terbaru (v{VERSION}){RESET} {DIM}[git: {script_dir}]{RESET}")
+        else:
+            print(f"{GREEN}✓ Berhasil update cek-model: v{VERSION} → v{new_ver}{RESET} {DIM}[git: {script_dir}]{RESET}")
+        return
+
+    # Mode standalone: download langsung dari GitHub Raw
+    url = f"{RAW_UPDATE_URL}?t={int(time.time())}"
+    if not json_mode:
+        print(f"{CYAN}→ Mengunduh versi terbaru dari GitHub...{RESET}")
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": f"cek-model/{VERSION}",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw_bytes = resp.read()
+        new_src = raw_bytes.decode("utf-8")
+    except Exception as e:
+        if json_mode:
+            print(json.dumps({"ok": False, "mode": "http", "error": str(e)}))
+        else:
+            print(f"{RED}✗ Gagal mengunduh update dari GitHub: {e}{RESET}", file=sys.stderr)
+        sys.exit(1)
+
+    if not new_src.startswith("#!/usr/bin/env python3") or "def audit_single_model(" not in new_src:
+        err_msg = "File yang diunduh tidak valid (header/fungsi utama tidak ditemukan)"
+        if json_mode:
+            print(json.dumps({"ok": False, "mode": "http", "error": err_msg}))
+        else:
+            print(f"{RED}✗ {err_msg}{RESET}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        compile(new_src, "cek-model", "exec")
+    except SyntaxError as e:
+        err_msg = f"File update gagal validasi syntax Python: {e}"
+        if json_mode:
+            print(json.dumps({"ok": False, "mode": "http", "error": err_msg}))
+        else:
+            print(f"{RED}✗ {err_msg}{RESET}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        with open(script_path, "r", encoding="utf-8") as f:
+            cur_src = f.read()
+    except OSError:
+        cur_src = ""
+
+    new_ver = _extract_version(new_src) or "unknown"
+    if new_src == cur_src:
+        if json_mode:
+            print(json.dumps({
+                "ok": True,
+                "mode": "http",
+                "updated": False,
+                "old_version": VERSION,
+                "new_version": new_ver,
+                "path": script_path,
+            }))
+        else:
+            print(f"{GREEN}✓ cek-model sudah versi terbaru (v{VERSION}){RESET} {DIM}[{script_path}]{RESET}")
+        return
+
+    tmp_path = f"{script_path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(new_src)
+        os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, script_path)
+    except OSError as e:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        if json_mode:
+            print(json.dumps({"ok": False, "mode": "http", "error": str(e)}))
+        else:
+            print(f"{RED}✗ Gagal menulis update ke {script_path}: {e}{RESET}", file=sys.stderr)
+            if isinstance(e, PermissionError):
+                print(f"  {DIM}Coba jalankan dengan sudo jika terinstal di folder sistem.{RESET}", file=sys.stderr)
+        sys.exit(1)
+
+    if json_mode:
+        print(json.dumps({
+            "ok": True,
+            "mode": "http",
+            "updated": True,
+            "old_version": VERSION,
+            "new_version": new_ver,
+            "path": script_path,
+        }))
+    else:
+        print(f"{GREEN}✓ Berhasil update cek-model: v{VERSION} → v{new_ver}{RESET} {DIM}[{script_path}]{RESET}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Audit forensik keaslian model & provider di 9Router")
-    parser.add_argument("target", nargs="?", help="Nama model (mis. bbb/deepseek-v4.1-flash-1017-stable) atau nama combo (mis. Mectov)")
+    parser.add_argument("target", nargs="?", help="Nama model (mis. bbb/deepseek-v4.1-flash-1017-stable), nama combo, atau 'update'")
+    parser.add_argument("-v", "--version", action="version", version=f"cek-model v{VERSION}")
+    parser.add_argument("-u", "--update", action="store_true", help="Update cek-model otomatis ke versi terbaru dari GitHub")
     parser.add_argument("-l", "--list", action="store_true", help="Tampilkan daftar semua combo, provider prefix, & setting 9Router")
     parser.add_argument("--all-keys", action="store_true", help="Audit semua API key yang terdaftar pada provider tersebut")
     parser.add_argument("-w", "--workers", type=int, default=4, help="Jumlah worker paralel saat cek combo / --all-keys (default: 4)")
@@ -1333,6 +1508,10 @@ def main():
     mode_grp.add_argument("--deep", action="store_true", help="Paksa cek tool calling & vision (default ON untuk 1 model)")
     mode_grp.add_argument("--fast", action="store_true", help="Skip cek tool calling & vision (default untuk combo)")
     args = parser.parse_args()
+
+    if args.update or args.target == "update":
+        self_update(json_mode=args.json)
+        return
 
     combos, prefix_map, router_meta = load_db_context()
 

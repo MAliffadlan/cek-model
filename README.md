@@ -17,8 +17,16 @@ Tool CLI Python (zero external dependencies, pure stdlib) untuk **audit forensik
 - **Parallel Combo & Multi-Key Audit:** eksekusi paralel (`--workers 4`) untuk semua model dalam 1 combo atau semua API key dalam 1 provider (`--all-keys`).
 - **Auto Stream Fallback:** otomatis fallback ke `stream=True` jika request non-streaming terkena *read timeout*.
 
-## Instalasi
+## Instalasi & Update
 
+### Opsi 1 — 1 Baris (Paling Gampang, Sekaligus buat Update dari Versi Lama)
+Cocok buat instal cepat atau buat pengguna versi lama yang belum punya fitur `--update`:
+```bash
+mkdir -p ~/.local/bin && curl -fsSL https://raw.githubusercontent.com/MAliffadlan/cek-model/main/cek-model -o ~/.local/bin/cek-model && chmod +x ~/.local/bin/cek-model
+```
+*(Pastikan `~/.local/bin` sudah masuk ke `PATH` shell kamu.)*
+
+### Opsi 2 — Via Git Clone
 ```bash
 git clone https://github.com/MAliffadlan/cek-model.git
 cd cek-model
@@ -27,9 +35,21 @@ mkdir -p ~/.local/bin
 ln -sf "$PWD/cek-model" ~/.local/bin/cek-model
 ```
 
+### Cara Update ke Depannya
+Mulai `v1.2.0`, cukup jalankan perintah bawaan (otomatis mendeteksi apakah diinstal lewat `git clone` atau file standalone `curl`):
+```bash
+cek-model --update
+# atau
+cek-model update
+```
+
 ## Penggunaan
 
 ```bash
+# Cek versi & update otomatis ke versi terbaru dari GitHub
+cek-model --version
+cek-model --update
+
 # Lihat daftar semua combo, prefix provider, jumlah key aktif, & setting 9Router
 cek-model --list
 
