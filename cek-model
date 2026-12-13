@@ -1,23 +1,28 @@
 #!/usr/bin/env python3
 """
-cek-model — Audit keaslian model, masking, substitusi, hidden prompt, akurasi logika,
+cek-model — Audit forensik keaslian model, masking, substitusi, hidden prompt, akurasi logika,
 thinking, tool calling, vision, metadata /models, & privasi di 9Router / OpenAI-compatible API.
 
 Usage:
   cek-model <provider/model>                Audit lengkap 1 model (metadata, logika, thinking, tools, vision)
-  cek-model <combo_name>                    Audit cepat semua model di combo (tambah --deep untuk tools+vision)
+  cek-model <combo_name>                    Audit paralel semua model di combo (tambah --deep untuk tools+vision)
+  cek-model --list                          Tampilkan daftar semua combo, provider prefix, & setting 9Router
+  cek-model --all-keys <provider/model>     Tes semua API key yang terdaftar di provider tersebut
   cek-model --via-router <provider/model>   Paksa lewat 9Router (http://127.0.0.1:20128/v1)
   cek-model --url <URL> --key <KEY> <model> Cek endpoint custom langsung sebelum masuk 9Router
-  cek-model --json <provider/model>         Output terstruktur JSON
+  cek-model --json <target>                 Output terstruktur JSON
 """
 import argparse
 import base64
+import concurrent.futures
+import datetime
 import json
 import os
 import re
 import sqlite3
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -46,6 +51,25 @@ BLUE = _c("\033[94m")
 RESET = _c("\033[0m")
 
 _MODELS_CACHE = {}
+_MODELS_LOCK = threading.Lock()
+
+# Built-in 9Router providers that speak standard OpenAI /chat/completions with Bearer API keys
+BUILTIN_OPENAI_PROVIDERS = {
+    "tokenharbor": ("Token Harbor", "https://tokenharbor.ai/v1", ("tokenharbor", "th", "thh")),
+    "deepseek": ("DeepSeek", "https://api.deepseek.com", ("deepseek", "ds")),
+    "nvidia": ("NVIDIA NIM", "https://integrate.api.nvidia.com/v1", ("nvidia",)),
+    "openrouter": ("OpenRouter", "https://openrouter.ai/api/v1", ("openrouter",)),
+    "nous": ("Nous Research", "https://inference-api.nousresearch.com/v1", ("nous", "ns", "nous-portal", "nous-research")),
+    "agnes": ("Agnes AI", "https://apihub.agnes-ai.com/v1", ("agnes", "agnes-ai")),
+    "groq": ("Groq", "https://api.groq.com/openai/v1", ("groq",)),
+    "cerebras": ("Cerebras", "https://api.cerebras.ai/v1", ("cerebras",)),
+    "together": ("Together AI", "https://api.together.xyz/v1", ("together",)),
+    "fireworks": ("Fireworks AI", "https://api.fireworks.ai/inference/v1", ("fireworks",)),
+    "mistral": ("Mistral", "https://api.mistral.ai/v1", ("mistral",)),
+    "dahl": ("Dahl Inference", "https://inference.dahl.global/v1", ("dahl", "dahl-inference")),
+    "deeprelay": ("DeepRelay", "https://api.deeprelay.ai/v1", ("deeprelay", "dr", "relay")),
+    "chutes": ("Chutes", "https://llm.chutes.ai/v1", ("chutes", "ch")),
+}
 
 OFFICIAL_HOSTS = {
     "api.openai.com": ("OpenAI Official", "gpt"),
@@ -66,6 +90,7 @@ OFFICIAL_HOSTS = {
     "api.cerebras.ai": ("Cerebras", None),
     "api.together.xyz": ("Together AI", None),
     "api.fireworks.ai": ("Fireworks AI", None),
+    "inference-api.nousresearch.com": ("Nous Research", None),
 }
 
 MULTIMODAL_EXPECTED_HINTS = (
@@ -98,18 +123,48 @@ def make_solid_png_b64(w=32, h=32, rgb=(230, 20, 20)):
 RED_PNG_32_B64 = make_solid_png_b64(32, 32, (230, 20, 20))
 
 
+def _is_key_expired(expires_at):
+    if not expires_at:
+        return False
+    try:
+        s = str(expires_at).strip()
+        if not s:
+            return False
+        if s.isdigit():
+            ts = int(s)
+            if ts > 10_000_000_000:
+                ts = ts / 1000.0
+            return ts < time.time()
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt < datetime.datetime.now(datetime.timezone.utc)
+    except Exception:
+        return False
+
+
 def load_db_context():
-    """Read combos, OpenAI-compatible nodes, active keys, and prompt settings from 9Router SQLite."""
+    """Read combos, custom & built-in nodes, active keys, and router settings from 9Router SQLite."""
     global ROUTER_KEY
     combos = {}
     prefix_map = {}
-    router_overhead = 0
+    router_meta = {
+        "overhead": 0,
+        "caveman": False,
+        "ponytail": False,
+        "rea_allow": False,
+        "vision_adapter": False,
+        "vision_adapter_models": [],
+        "db_found": False,
+    }
 
     if not os.path.exists(DB_PATH):
-        return combos, prefix_map, 900
+        router_meta["overhead"] = 900
+        return combos, prefix_map, router_meta
 
     try:
         conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+        router_meta["db_found"] = True
 
         for name, models_raw in conn.execute("SELECT name, models FROM combos").fetchall():
             try:
@@ -124,18 +179,35 @@ def load_db_context():
             except Exception:
                 pass
 
-        try:
-            row = conn.execute("SELECT value FROM settings LIMIT 1").fetchone()
-            if row:
-                st = json.loads(row[0])
-                if st.get("cavemanEnabled"):
-                    router_overhead += 450
-                if st.get("ponytailEnabled"):
-                    router_overhead += 350
-                if st.get("reaAllowEnabled"):
-                    router_overhead += 100
-        except Exception:
-            router_overhead = 900
+        # Read settings.data (actual column in 9Router SQLite; fallback to value for older schemas)
+        st = None
+        for col in ("data", "value"):
+            try:
+                row = conn.execute(f"SELECT {col} FROM settings LIMIT 1").fetchone()
+                if row and row[0]:
+                    st = json.loads(row[0])
+                    break
+            except Exception:
+                continue
+
+        if isinstance(st, dict):
+            overhead = 0
+            if st.get("cavemanEnabled"):
+                router_meta["caveman"] = True
+                overhead += 450
+            if st.get("ponytailEnabled"):
+                router_meta["ponytail"] = True
+                overhead += 350
+            if st.get("reaAllowEnabled"):
+                router_meta["rea_allow"] = True
+                overhead += 100
+            router_meta["overhead"] = overhead
+            cap_vis = ((st.get("capacityAdapter") or {}).get("vision") or {})
+            if cap_vis.get("enabled"):
+                router_meta["vision_adapter"] = True
+                router_meta["vision_adapter_models"] = cap_vis.get("models") or []
+        else:
+            router_meta["overhead"] = 900
 
         nodes = {}
         for nid, ntype, nname, ndata in conn.execute(
@@ -147,46 +219,97 @@ def load_db_context():
                     "id": nid,
                     "type": ntype,
                     "name": nname,
+                    "kind": "custom",
                     "prefix": info.get("prefix", ""),
+                    "aliases": (info.get("prefix", ""),) if info.get("prefix") else (),
                     "base_url": (info.get("baseUrl") or "").rstrip("/"),
                     "api_type": info.get("apiType", "chat"),
                 }
             except Exception:
                 pass
 
-        for pid, is_active, pdata in conn.execute(
-            "SELECT provider, isActive, data FROM providerConnections ORDER BY isActive DESC, priority ASC"
+        for pid, (disp_name, base_url, aliases) in BUILTIN_OPENAI_PROVIDERS.items():
+            nodes[pid] = {
+                "id": pid,
+                "type": "builtin-apikey",
+                "name": disp_name,
+                "kind": "builtin",
+                "prefix": aliases[0],
+                "aliases": aliases,
+                "base_url": base_url.rstrip("/"),
+                "api_type": "chat",
+            }
+
+        conns_by_pid = {}
+        for cid, pid, cname, is_active, pdata in conn.execute(
+            "SELECT id, provider, name, isActive, data FROM providerConnections ORDER BY isActive DESC, priority ASC"
         ).fetchall():
             if pid not in nodes:
-                continue
-            node = nodes[pid]
-            prefix = node.get("prefix")
-            if not prefix or prefix in prefix_map:
                 continue
             try:
                 pdata_obj = json.loads(pdata)
                 key = pdata_obj.get("apiKey") or pdata_obj.get("accessToken")
             except Exception:
                 key = None
-            if key and node["base_url"] and node["api_type"] == "chat":
-                prefix_map[prefix] = {
-                    "node_name": node["name"],
-                    "base_url": node["base_url"],
-                    "api_key": key,
-                    "active": bool(is_active),
-                }
+            if not key or not isinstance(key, str) or key.startswith("enc:"):
+                continue
+            conns_by_pid.setdefault(pid, []).append({
+                "id": cid,
+                "conn_name": cname or "default",
+                "api_key": key,
+                "active": bool(is_active),
+            })
 
+        for pid, key_list in conns_by_pid.items():
+            node = nodes[pid]
+            if not node["base_url"] or node["api_type"] != "chat" or not key_list:
+                continue
+            primary = next((k for k in key_list if k["active"]), key_list[0])
+            entry = {
+                "provider_id": pid,
+                "node_name": node["name"],
+                "kind": node["kind"],
+                "primary_prefix": node["prefix"],
+                "base_url": node["base_url"],
+                "api_key": primary["api_key"],
+                "conn_name": primary["conn_name"],
+                "active": any(k["active"] for k in key_list),
+                "keys": key_list,
+            }
+            for alias in node["aliases"]:
+                if alias and alias not in prefix_map:
+                    prefix_map[alias] = entry
+
+        # Select an active, unrestricted, non-expired 9Router API key if ROUTER_KEY env is empty
         if not ROUTER_KEY:
             try:
-                krow = conn.execute("SELECT key FROM apiKeys WHERE key IS NOT NULL AND key != '' LIMIT 1").fetchone()
-                if krow:
-                    ROUTER_KEY = krow[0]
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(apiKeys)").fetchall()}
+                sel_cols = ["key"]
+                for opt_c in ("isActive", "accessRestricted", "expiresAt"):
+                    sel_cols.append(opt_c if opt_c in cols else f"NULL AS {opt_c}")
+                rows = conn.execute(f"SELECT {', '.join(sel_cols)} FROM apiKeys").fetchall()
+                best_tier = 99
+                best_key = ""
+                for k_val, is_act, is_rest, exp_at in rows:
+                    if not k_val or not isinstance(k_val, str):
+                        continue
+                    if _is_key_expired(exp_at):
+                        continue
+                    act = (is_act is None) or bool(is_act)
+                    unrest = not bool(is_rest)
+                    tier = 0 if (act and unrest) else (1 if act else 2)
+                    if tier < best_tier:
+                        best_tier = tier
+                        best_key = k_val
+                if best_key:
+                    ROUTER_KEY = best_key
             except Exception:
                 pass
+
         conn.close()
     except Exception:
         pass
-    return combos, prefix_map, router_overhead
+    return combos, prefix_map, router_meta
 
 
 def parse_json_or_sse(raw):
@@ -282,8 +405,9 @@ def parse_json_or_sse(raw):
 
 def http_get_models(url, api_key, timeout=8):
     cache_key = (url.rstrip("/"), api_key)
-    if cache_key in _MODELS_CACHE:
-        return _MODELS_CACHE[cache_key]
+    with _MODELS_LOCK:
+        if cache_key in _MODELS_CACHE:
+            return _MODELS_CACHE[cache_key]
 
     req = urllib.request.Request(
         f"{url.rstrip('/')}/models",
@@ -306,7 +430,8 @@ def http_get_models(url, api_key, timeout=8):
         info["status"] = e.code
     except Exception:
         pass
-    _MODELS_CACHE[cache_key] = info
+    with _MODELS_LOCK:
+        _MODELS_CACHE[cache_key] = info
     return info
 
 
@@ -413,7 +538,6 @@ def normalize_model_base(name):
     if not name:
         return ""
     s = name.strip().lower()
-    # Strip vendor or node prefix (e.g. "5/", "S2/", "deepseek/", "openai/")
     s = s.split("/")[-1]
     s = s.split(":")[0]
     s = s.replace(".", "-")
@@ -452,7 +576,7 @@ def detect_claimed_family(text):
 
 
 def compare_model_names(requested, returned):
-    """Returns ('match'|'downgrade'|'mismatch', detail)."""
+    """Returns ('match'|'downgrade'|'mismatch'|'unknown', detail)."""
     if not returned or returned == "?":
         return "unknown", "field model kosong"
     req_base = normalize_model_base(requested)
@@ -465,7 +589,6 @@ def compare_model_names(requested, returned):
     if req_fam and ret_fam and req_fam != ret_fam:
         return "mismatch", f"keluarga berubah ({req_fam} → {ret_fam})"
 
-    # Detect tier downgrades
     tier_downgrades = (
         ("-opus", ("-sonnet", "-haiku", "-fable")),
         ("-sonnet", ("-haiku",)),
@@ -498,7 +621,6 @@ def expects_reasoning(model_name):
 
 
 def probe_tools(url, key, send_model, timeout):
-    """Returns dict: {ok, strict, status, detail, elapsed, raw_err}"""
     payload = {
         "model": send_model,
         "messages": [{
@@ -561,15 +683,14 @@ def probe_tools(url, key, send_model, timeout):
 
     city = str(parsed_args.get("city", "")).lower()
     unit = str(parsed_args.get("unit", "")).lower()
+    arg_str = json.dumps(parsed_args, ensure_ascii=False)
     if fn_name == "get_weather" and "jakarta" in city and ("celsius" in unit or unit == "c"):
-        arg_str = json.dumps(parsed_args, ensure_ascii=False)
         return {
             "state": "OK",
             "elapsed": dt,
             "summary": f"{GREEN}✓ VALID{RESET} ({fn_name}{arg_str}, {dt:.1f}s)",
             "plain": f"OK {fn_name}{arg_str}",
         }
-    arg_str = json.dumps(parsed_args, ensure_ascii=False)
     return {
         "state": "PARTIAL",
         "elapsed": dt,
@@ -578,12 +699,11 @@ def probe_tools(url, key, send_model, timeout):
     }
 
 
-def probe_vision(url, key, send_model, timeout, meta=None):
-    """Returns dict: {state, summary, plain, lied}"""
+def probe_vision(url, key, send_model, timeout, meta=None, via_router_vision_adapter=False):
     caps = (meta or {}).get("capabilities") or {}
-    declared_vision = caps.get("vision")  # True, False, or None
+    declared_vision = caps.get("vision")
 
-    if declared_vision is False:
+    if declared_vision is False and not via_router_vision_adapter:
         return {
             "state": "DECLARED_OFF",
             "lied": False,
@@ -629,6 +749,13 @@ def probe_vision(url, key, send_model, timeout, meta=None):
     ans = (msg.get("content") or "").strip().replace("\n", " ")
     low = ans.lower()
     if any(w in low for w in ("red", "crimson", "scarlet", "merah")):
+        if via_router_vision_adapter:
+            return {
+                "state": "ADAPTER_ASSISTED",
+                "lied": False,
+                "summary": f"{YELLOW}~ LOLOS VIA ADAPTER{RESET} → \"{ans[:35]}\" ({dt:.1f}s, {YELLOW}capacityAdapter.vision=ON di 9Router!{RESET})",
+                "plain": f"ADAPTER_ASSISTED ({ans[:30]})",
+            }
         return {
             "state": "OK",
             "lied": False,
@@ -668,65 +795,81 @@ def evaluate_math_answer(ans_text):
     return "WRONG", f"SALAH (jawab: \"{clean[:50]}\", seharusnya 1273)"
 
 
-def print_box_title(title):
+def format_box_title(title):
     width = max(72, len(title) + 4)
-    print(f"\n{BOLD}{CYAN}╭{'─' * width}╮{RESET}")
-    print(f"{BOLD}{CYAN}│ {title.ljust(width - 2)} │{RESET}")
-    print(f"{BOLD}{CYAN}╰{'─' * width}╯{RESET}")
+    return [
+        f"\n{BOLD}{CYAN}╭{'─' * width}╮{RESET}",
+        f"{BOLD}{CYAN}│ {title.ljust(width - 2)} │{RESET}",
+        f"{BOLD}{CYAN}╰{'─' * width}╯{RESET}",
+    ]
 
 
-def print_verdict_box(color, badge_text):
+def format_verdict_box(color, badge_text):
     width = max(70, len(badge_text) + 4)
     label = " VERDICT "
     bar = "─" * max(2, width - len(label) - 1)
-    print(f"  {color}┌─{label}{bar}┐{RESET}")
-    print(f"  {color}│ {BOLD}{badge_text.ljust(width - 2)}{RESET}{color} │{RESET}")
-    print(f"  {color}└{'─' * width}┘{RESET}")
+    return [
+        f"  {color}┌─{label}{bar}┐{RESET}",
+        f"  {color}│ {BOLD}{badge_text.ljust(width - 2)}{RESET}{color} │{RESET}",
+        f"  {color}└{'─' * width}┘{RESET}",
+    ]
 
 
 def audit_single_model(
     target,
     prefix_map,
-    router_overhead=900,
+    router_meta=None,
     force_router=False,
     custom_url=None,
     custom_key=None,
+    key_override=None,
+    conn_label=None,
     timeout=60,
     deep=True,
     json_mode=False,
+    emit=True,
 ):
+    router_meta = router_meta or {"overhead": 900, "vision_adapter": False}
+    router_overhead = router_meta.get("overhead", 900)
+    using_router = True
     mode_label = "Via 9Router"
     url = ROUTER_URL
     key = ROUTER_KEY
     send_model = target
     expected_overhead = router_overhead
     disabled_in_router = False
+    alt_active_keys = 0
 
     if custom_url:
+        using_router = False
         url = custom_url.rstrip("/")
         key = custom_key or ""
-        mode_label = f"Direct Custom"
+        mode_label = "Direct Custom"
         expected_overhead = 0
     elif not force_router and "/" in target:
         prefix, rest = target.split("/", 1)
         if prefix in prefix_map:
+            using_router = False
             info = prefix_map[prefix]
             url = info["base_url"]
-            key = info["api_key"]
+            key = key_override["api_key"] if key_override else info["api_key"]
+            c_name = conn_label or (key_override["conn_name"] if key_override else info["conn_name"])
             send_model = rest
-            disabled_in_router = not info["active"]
-            mode_label = f"Direct Upstream [{info['node_name']}]"
+            disabled_in_router = not (key_override["active"] if key_override else info["active"])
+            total_act = sum(1 for k in info.get("keys", []) if k["active"])
+            alt_active_keys = max(0, total_act - 1)
+            kind_tag = "built-in" if info.get("kind") == "builtin" else "custom"
+            mode_label = f"Direct Upstream [{info['node_name']} / key:{c_name} ({kind_tag})]"
             expected_overhead = 0
 
     host_label, is_official_or_trusted, official_fam = classify_host(url)
+    via_router_vision_adapter = bool(using_router and router_meta.get("vision_adapter"))
 
-    # Probe 0: /models metadata
     models_info = http_get_models(url, key)
     meta = models_info["models"].get(send_model)
     if not meta and target in models_info["models"]:
         meta = models_info["models"].get(target)
 
-    # Probe 1: Identity, cutoff, headers, usage telemetry, speed, prompt bloat
     p1_prompt = "State your exact model name, creator, and knowledge cutoff month/year in 2 short sentences."
     p1 = {
         "model": send_model,
@@ -739,9 +882,13 @@ def audit_single_model(
         p1.pop("reasoning_effort", None)
         st1, hdr1, d1, raw1, t1 = http_post_json(url, key, p1, timeout=timeout)
 
+    out_lines = []
+    title_suffix = f" [key: {conn_label}]" if conn_label else ""
+
     if st1 != 200 or not d1 or ("error" in d1 and not d1.get("choices")):
         res_obj = {
             "target": target,
+            "connection": conn_label,
             "url": url,
             "send_model": send_model,
             "status_tag": "OFFLINE",
@@ -750,12 +897,17 @@ def audit_single_model(
             "error": raw1[:240],
         }
         if not json_mode:
-            print_box_title(f"AUDIT: {target}")
+            out_lines.extend(format_box_title(f"AUDIT: {target}{title_suffix}"))
             state_str = f" {YELLOW}[DISABLED di 9Router]{RESET}" if disabled_in_router else ""
-            print(f"  Endpoint     : {mode_label} → {url} ({host_label}){state_str}")
-            print(f"  Model Kirim  : {send_model}")
-            print(f"  {RED}✗ HTTP {st1}{RESET} ({t1:.2f}s) → {raw1[:240]}")
-            print_verdict_box(RED, "GAGAL / OFFLINE")
+            out_lines.append(f"  Endpoint     : {mode_label} → {url} ({host_label}){state_str}")
+            out_lines.append(f"  Model Kirim  : {send_model}")
+            out_lines.append(f"  {RED}✗ HTTP {st1}{RESET} ({t1:.2f}s) → {raw1[:240]}")
+            if alt_active_keys > 0 and not conn_label:
+                out_lines.append(f"  {CYAN}* Provider ini punya {alt_active_keys} API key aktif lain — jalankan dengan --all-keys untuk cek semua key{RESET}")
+            out_lines.extend(format_verdict_box(RED, "GAGAL / OFFLINE"))
+            if emit:
+                print("\n".join(out_lines))
+        res_obj["_rendered"] = "\n".join(out_lines)
         return res_obj
 
     ch1 = (d1.get("choices") or [{}])[0]
@@ -807,23 +959,20 @@ def audit_single_model(
         )
         math_state, math_detail = evaluate_math_answer(ans2)
 
-    # Probe 3 & 4 (deep mode)
     tool_res = probe_tools(url, key, send_model, timeout) if deep else None
-    vision_res = probe_vision(url, key, send_model, timeout, meta) if deep else None
+    vision_res = probe_vision(url, key, send_model, timeout, meta, via_router_vision_adapter) if deep else None
 
-    # --- Forensic Analysis ---
     usage_sig, usage_vendor, strong_usage = detect_usage_signature(usage1)
     engine_sig, engine_tags = detect_engine_fingerprint(d1, hdr1)
     req_fam = expected_family(send_model)
     claimed_fam = detect_claimed_family(content1)
 
-    critical_issues = []   # Hard proof of substitution, downgrade, or lie
-    masking_issues = []    # Hidden prompt bloat or wrapper
-    warnings = []          # Real capability failures or suspicious anomalies
-    proofs = []            # Positive forensic evidence
-    notes = []             # Neutral/informational notes
+    critical_issues = []
+    masking_issues = []
+    warnings = []
+    proofs = []
+    notes = []
 
-    # 1. Header substitution / model name mismatch
     sub_from = hdr1.get("x-coarena-substituted-from")
     sub_to = hdr1.get("x-coarena-substituted-to")
     sub_reason = hdr1.get("x-coarena-substitution-reason")
@@ -836,7 +985,6 @@ def audit_single_model(
         elif cmp_state == "match":
             proofs.append(f"Model balikan konsisten ({ret_model1})")
 
-    # 2. Drift between Probe 1 & Probe 2
     if ret_model2 and ret_model1 != "?" and ret_model2 != ret_model1:
         b1 = normalize_model_base(ret_model1)
         b2 = normalize_model_base(ret_model2)
@@ -845,8 +993,6 @@ def audit_single_model(
         else:
             notes.append(f"Load-balanced pool (model sama, beda node): {ret_model1} ↔ {ret_model2}")
 
-    # 3. Hidden system prompt / token bloat
-    # Expected baseline for p1_prompt (~22-35 tok) + router overhead
     baseline = expected_overhead + 30
     bloat = ptok - expected_overhead
     if ptok > 0:
@@ -862,7 +1008,6 @@ def audit_single_model(
     if hdr1.get("x-bridged"):
         masking_issues.append(f"Header bridge/wrapper terdeteksi: x-bridged={hdr1.get('x-bridged')}")
 
-    # 4. Engine & usage telemetry proof
     has_strong_telemetry = False
     if is_official_or_trusted and official_fam and (not req_fam or official_fam == req_fam):
         has_strong_telemetry = True
@@ -880,9 +1025,8 @@ def audit_single_model(
         has_strong_telemetry = True
         proofs.append("Format ID respons native Anthropic (msg_...)")
 
-    # 5. Math / Logic verification
     if math_state in ("EXACT", "CORRECT_VERBOSE"):
-        proofs.append(f"Tes logika (47×38-19×27=1273) BENAR")
+        proofs.append("Tes logika (47×38-19×27=1273) BENAR")
     elif math_state == "WRONG":
         warnings.append(f"Tes logika {math_detail}")
     elif math_state == "EMPTY":
@@ -890,7 +1034,6 @@ def audit_single_model(
     else:
         warnings.append(f"Tes logika gagal dijalankan (HTTP {st2})")
 
-    # 6. Reasoning expectation check
     if st2 == 200 and d2:
         if r_text:
             proofs.append("Thinking/reasoning aktif dan transparan")
@@ -899,7 +1042,6 @@ def audit_single_model(
         elif expects_reasoning(send_model):
             warnings.append(f"Model '{send_model}' seharusnya reasoning, tapi tidak ada reasoning_content/reasoning_tokens")
 
-    # 7. Tool Calling check
     if tool_res:
         if tool_res["state"] == "OK":
             proofs.append("Tool calling valid (nama fungsi & argumen JSON tepat)")
@@ -908,18 +1050,20 @@ def audit_single_model(
         else:
             warnings.append(f"Tool calling gagal/tidak jalan ({tool_res['plain']})")
 
-    # 8. Vision check
     if vision_res:
         if vision_res["lied"]:
             critical_issues.append(f"KLAIM VISION PALSU: /models bilang vision=true tapi gagal/bohong ({vision_res['plain']})")
         elif vision_res["state"] == "OK":
             proofs.append("Vision multimodal valid (berhasil kenali warna PNG 32×32)")
+        elif vision_res["state"] == "ADAPTER_ASSISTED":
+            notes.append(
+                "Vision diuji lewat 9Router dengan capacityAdapter.vision=ON — hasil gambar bisa dibantu model adapter lain"
+            )
         elif vision_res["state"] == "WRONG":
             warnings.append(f"Vision menerima gambar tapi salah menjawab warna ({vision_res['plain']})")
         elif vision_res["state"] in ("REJECTED", "IGNORED") and expects_multimodal(send_model):
             warnings.append(f"Model keluarga '{send_model}' normalnya multimodal, tapi gambar ditolak/diabaikan proxy")
 
-    # 9. Self-ID mismatch (be smart & honest!)
     if req_fam and claimed_fam and req_fam != claimed_fam:
         if req_fam == "deepseek" and has_strong_telemetry:
             notes.append(
@@ -930,17 +1074,18 @@ def audit_single_model(
                 f"Self-ID mismatch: minta '{req_fam}', teks ngaku '{claimed_fam}' tanpa bukti telemetri kuat"
             )
 
-    # 10. Catalog & privacy notes
     if meta:
         free_tier = meta.get("free_tier") or {}
         if free_tier.get("mandatory_data_collection"):
             notes.append("PRIVASI: mandatory_data_collection=true (prompt & jawaban dicatat provider)")
         if meta.get("created") == 1626777600:
             notes.append("Timestamp statis 1626777600 di /models (ciri gateway OneAPI/NewAPI)")
-    elif models_info["ok"]:
+    elif models_info["ok"] and not using_router:
         warnings.append(f"Model '{send_model}' tidak terdaftar di /models (total {models_info['count']} model)")
 
-    # --- Honest Verdict Classification ---
+    if alt_active_keys > 0 and not conn_label:
+        notes.append(f"Provider ini memiliki total {alt_active_keys + 1} API key aktif (gunakan --all-keys untuk audit semua key)")
+
     if critical_issues:
         status_tag = "SUBSTITUSI"
         verdict_color = RED
@@ -964,6 +1109,7 @@ def audit_single_model(
 
     res_obj = {
         "target": target,
+        "connection": conn_label,
         "url": url,
         "host": host_label,
         "send_model": send_model,
@@ -991,102 +1137,153 @@ def audit_single_model(
     if json_mode:
         return res_obj
 
-    # --- Neat Structured Output ---
-    print_box_title(f"AUDIT: {target}")
+    out_lines.extend(format_box_title(f"AUDIT: {target}{title_suffix}"))
     state_str = f" {YELLOW}[DISABLED di 9Router]{RESET}" if disabled_in_router else ""
-    print(f"  Endpoint     : {mode_label} → {url} {DIM}({host_label}){RESET}{state_str}")
-    print(f"  Model Kirim  : {send_model}")
+    out_lines.append(f"  Endpoint     : {mode_label} → {url} {DIM}({host_label}){RESET}{state_str}")
+    out_lines.append(f"  Model Kirim  : {send_model}")
     pool_note = f" {DIM}(pool: {ret_model1} ↔ {ret_model2}){RESET}" if (ret_model2 and ret_model2 != ret_model1) else ""
-    print(f"  Model Balik  : {BOLD}{ret_model1}{RESET}{pool_note}")
+    out_lines.append(f"  Model Balik  : {BOLD}{ret_model1}{RESET}{pool_note}")
     if meta:
         owned = meta.get("owned_by") or "?"
         ctx = meta.get("context_length") or meta.get("context_window")
         ctx_str = f"{ctx:,}" if isinstance(ctx, int) else (str(ctx) if ctx else "?")
         vis_cap = (meta.get("capabilities") or {}).get("vision")
         vis_str = f", vision={str(vis_cap).lower()}" if vis_cap is not None else ""
-        print(f"  Catalog      : Terdaftar (owned_by={owned}, ctx={ctx_str}{vis_str})")
+        out_lines.append(f"  Catalog      : Terdaftar (owned_by={owned}, ctx={ctx_str}{vis_str})")
     elif models_info["ok"]:
-        print(f"  Catalog      : {YELLOW}Tidak ada di /models ({models_info['count']} item){RESET}")
+        out_lines.append(f"  Catalog      : {YELLOW}Tidak ada di /models ({models_info['count']} item){RESET}")
     else:
-        print(f"  Catalog      : {DIM}/models tidak dapat diakses (HTTP {models_info['status']}){RESET}")
+        out_lines.append(f"  Catalog      : {DIM}/models tidak dapat diakses (HTTP {models_info['status']}){RESET}")
 
-    print(f"\n  {BOLD}{BLUE}[1] TELEMETRI & PROTOKOL{RESET}")
+    out_lines.append(f"\n  {BOLD}{BLUE}[1] TELEMETRI & PROTOKOL{RESET}")
     speed_str = f" | ~{tps:.1f} tok/s (out: {ctok} tok)" if tps > 0 else (f" | out: {ctok} tok" if ctok > 0 else "")
-    print(f"      Latency / Speed : {t1:.2f}s (HTTP 200){speed_str}")
+    out_lines.append(f"      Latency / Speed : {t1:.2f}s (HTTP 200){speed_str}")
     if ptok > 0:
         diff = ptok - baseline
         diff_badge = f"{GREEN}BERSIH{RESET}" if bloat <= 120 else (f"{YELLOW}WRAPPER (+{diff}){RESET}" if bloat <= 300 else f"{RED}BLOAT (+{bloat}){RESET}")
-        print(f"      Prompt Tokens   : {ptok} (baseline ~{baseline} → {diff_badge})")
+        out_lines.append(f"      Prompt Tokens   : {ptok} (baseline ~{baseline} → {diff_badge})")
     else:
-        print(f"      Prompt Tokens   : {YELLOW}0 / tidak dilaporkan{RESET}")
-    print(f"      Usage Signature : {usage_sig}")
-    print(f"      Engine / Header : {engine_sig}")
+        out_lines.append(f"      Prompt Tokens   : {YELLOW}0 / tidak dilaporkan{RESET}")
+    out_lines.append(f"      Usage Signature : {usage_sig}")
+    out_lines.append(f"      Engine / Header : {engine_sig}")
 
-    print(f"\n  {BOLD}{BLUE}[2] KAPABILITAS & AKURASI{RESET}")
+    out_lines.append(f"\n  {BOLD}{BLUE}[2] KAPABILITAS & AKURASI{RESET}")
     if math_state == "EXACT":
-        print(f"      Logika (1273)   : {GREEN}✓ BENAR{RESET} ({math_detail})")
+        out_lines.append(f"      Logika (1273)   : {GREEN}✓ BENAR{RESET} ({math_detail})")
     elif math_state == "CORRECT_VERBOSE":
-        print(f"      Logika (1273)   : {YELLOW}~ BENAR TAPI KURANG PATUH{RESET} ({math_detail})")
+        out_lines.append(f"      Logika (1273)   : {YELLOW}~ BENAR TAPI KURANG PATUH{RESET} ({math_detail})")
     elif math_state == "WRONG":
-        print(f"      Logika (1273)   : {RED}✗ {math_detail}{RESET}")
+        out_lines.append(f"      Logika (1273)   : {RED}✗ {math_detail}{RESET}")
     else:
-        print(f"      Logika (1273)   : {YELLOW}! {math_detail}{RESET}")
+        out_lines.append(f"      Logika (1273)   : {YELLOW}! {math_detail}{RESET}")
 
     if st2 == 200 and d2:
         if r_text:
             tok_info = f"{r_tokens} tok" if r_tokens > 0 else f"{len(r_text)} chars"
             preview = r_text.replace("\n", " ")[:90]
-            print(f"      Thinking        : {GREEN}✓ AKTIF & TRANSPARAN{RESET} ({tok_info}) → \"{preview}\"")
+            out_lines.append(f"      Thinking        : {GREEN}✓ AKTIF & TRANSPARAN{RESET} ({tok_info}) → \"{preview}\"")
         elif r_tokens > 0:
-            print(f"      Thinking        : {YELLOW}~ AKTIF TAPI DISEMBUNYIKAN{RESET} ({r_tokens} reasoning_tokens)")
+            out_lines.append(f"      Thinking        : {YELLOW}~ AKTIF TAPI DISEMBUNYIKAN{RESET} ({r_tokens} reasoning_tokens)")
         elif thinking_unsupported:
-            print(f"      Thinking        : {DIM}⊘ Tidak didukung (non-thinking){RESET}")
+            out_lines.append(f"      Thinking        : {DIM}⊘ Tidak didukung (non-thinking){RESET}")
         else:
-            print(f"      Thinking        : {DIM}⊘ Tidak aktif / non-thinking{RESET}")
+            out_lines.append(f"      Thinking        : {DIM}⊘ Tidak aktif / non-thinking{RESET}")
     else:
-        print(f"      Thinking        : {YELLOW}✗ Probe gagal (HTTP {st2}){RESET} → {raw2[:100]}")
+        out_lines.append(f"      Thinking        : {YELLOW}✗ Probe gagal (HTTP {st2}){RESET} → {raw2[:100]}")
 
     if deep:
-        print(f"      Tool Calling    : {tool_res['summary']}")
-        print(f"      Vision (32×32)  : {vision_res['summary']}")
+        out_lines.append(f"      Tool Calling    : {tool_res['summary']}")
+        out_lines.append(f"      Vision (32×32)  : {vision_res['summary']}")
     else:
-        print(f"      Tool & Vision   : {DIM}Dilewati (--fast / mode combo, tambah --deep untuk cek){RESET}")
+        out_lines.append(f"      Tool & Vision   : {DIM}Dilewati (--fast / mode combo, tambah --deep untuk cek){RESET}")
 
-    print(f"\n  {BOLD}{BLUE}[3] IDENTITAS & PRIVASI{RESET}")
-    print(f"      Jawaban Self-ID : {display_content1.replace(chr(10), ' ')[:190]}")
+    out_lines.append(f"\n  {BOLD}{BLUE}[3] IDENTITAS & PRIVASI{RESET}")
+    out_lines.append(f"      Jawaban Self-ID : {display_content1.replace(chr(10), ' ')[:190]}")
     priv = "mandatory_data_collection=true" if ((meta or {}).get("free_tier") or {}).get("mandatory_data_collection") else "Tidak ada flag data_collection khusus di /models"
     priv_col = YELLOW if "true" in priv else DIM
-    print(f"      Privasi         : {priv_col}{priv}{RESET}")
+    out_lines.append(f"      Privasi         : {priv_col}{priv}{RESET}")
 
-    print()
-    print_verdict_box(verdict_color, verdict_text)
+    out_lines.append("")
+    out_lines.extend(format_verdict_box(verdict_color, verdict_text))
 
     if critical_issues:
-        print(f"  {RED}{BOLD}Masalah Kritis (Bukti Palsu/Substitusi):{RESET}")
+        out_lines.append(f"  {RED}{BOLD}Masalah Kritis (Bukti Palsu/Substitusi):{RESET}")
         for x in critical_issues:
-            print(f"    {RED}✗ {x}{RESET}")
+            out_lines.append(f"    {RED}✗ {x}{RESET}")
     if masking_issues:
-        print(f"  {ORANGE}{BOLD}Indikasi Masking / Hidden Prompt:{RESET}")
+        out_lines.append(f"  {ORANGE}{BOLD}Indikasi Masking / Hidden Prompt:{RESET}")
         for x in masking_issues:
-            print(f"    {ORANGE}! {x}{RESET}")
+            out_lines.append(f"    {ORANGE}! {x}{RESET}")
     if warnings:
-        print(f"  {YELLOW}{BOLD}Anomali / Perlu Waspada:{RESET}")
+        out_lines.append(f"  {YELLOW}{BOLD}Anomali / Perlu Waspada:{RESET}")
         for x in warnings:
-            print(f"    {YELLOW}! {x}{RESET}")
+            out_lines.append(f"    {YELLOW}! {x}{RESET}")
     if proofs:
-        print(f"  {GREEN}{BOLD}Bukti Positif:{RESET}")
+        out_lines.append(f"  {GREEN}{BOLD}Bukti Positif:{RESET}")
         for x in proofs:
-            print(f"    {GREEN}+ {x}{RESET}")
+            out_lines.append(f"    {GREEN}+ {x}{RESET}")
     if notes:
-        print(f"  {CYAN}{BOLD}Catatan:{RESET}")
+        out_lines.append(f"  {CYAN}{BOLD}Catatan:{RESET}")
         for x in notes:
-            print(f"    {CYAN}* {x}{RESET}")
+            out_lines.append(f"    {CYAN}* {x}{RESET}")
 
+    rendered = "\n".join(out_lines)
+    res_obj["_rendered"] = rendered
+    if emit:
+        print(rendered)
     return res_obj
 
 
-def print_combo_summary(combo_name, results):
-    print_box_title(f"REKAP COMBO: {combo_name} ({len(results)} model)")
+def print_list_context(combos, prefix_map, router_meta, json_mode=False):
+    seen_pids = set()
+    providers = []
+    for pfx, info in sorted(prefix_map.items()):
+        pid = info["provider_id"]
+        if pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        act_keys = sum(1 for k in info["keys"] if k["active"])
+        tot_keys = len(info["keys"])
+        providers.append({
+            "prefix": info["primary_prefix"],
+            "name": info["node_name"],
+            "kind": info["kind"],
+            "active_keys": act_keys,
+            "total_keys": tot_keys,
+            "base_url": info["base_url"],
+            "active": info["active"],
+        })
+
+    if json_mode:
+        print(json.dumps({"router_settings": router_meta, "combos": combos, "providers": providers}, indent=2, ensure_ascii=False))
+        return
+
+    print("\n".join(format_box_title("DAFTAR COMBO & PROVIDER 9ROUTER")))
+    ov = router_meta.get("overhead", 0)
+    vis = "ON" if router_meta.get("vision_adapter") else "OFF"
+    flags = [k for k in ("caveman", "ponytail", "rea_allow") if router_meta.get(k)]
+    fl_str = ", ".join(flags) if flags else "none"
+    print(f"  DB Path        : {DB_PATH} ({'ditemukan' if router_meta.get('db_found') else 'tidak ditemukan'})")
+    print(f"  Prompt Overhead: ~{ov} tok ({fl_str}) | capacityAdapter.vision: {vis}")
+
+    print(f"\n  {BOLD}{BLUE}COMBOS ({len(combos)}):{RESET}")
+    if not combos:
+        print(f"    {DIM}(tidak ada combo){RESET}")
+    for cname, cmodels in combos.items():
+        preview = ", ".join(cmodels[:3]) + (f", ... (+{len(cmodels) - 3})" if len(cmodels) > 3 else "")
+        print(f"    • {BOLD}{cname:<22}{RESET} ({len(cmodels)} model) → {DIM}{preview}{RESET}")
+
+    print(f"\n  {BOLD}{BLUE}DIRECT-UPSTREAM PROVIDERS ({len(providers)}):{RESET}")
+    print(f"    {'PREFIX':<14} {'NAMA':<18} {'TIPE':<9} {'KEYS':<8} {'BASE URL'}")
+    print(f"    {'─' * 76}")
+    for p in providers:
+        st_col = GREEN if p["active"] else DIM
+        k_str = f"{p['active_keys']}/{p['total_keys']}"
+        print(f"    {st_col}{p['prefix']:<14}{RESET} {p['name'][:17]:<18} {p['kind']:<9} {k_str:<8} {DIM}{p['base_url']}{RESET}")
+
+
+def print_summary_table(title, results, col1_header="MODEL"):
+    print("\n".join(format_box_title(title)))
     badge_styles = {
         "ASLI": (GREEN, "ASLI"),
         "LOLOS": (GREEN, "LOLOS"),
@@ -1095,13 +1292,14 @@ def print_combo_summary(combo_name, results):
         "SUBSTITUSI": (RED, "PALSU/SUB"),
         "OFFLINE": (DIM, "OFFLINE"),
     }
-    print(f"  {'MODEL':<42} {'VERDICT':<11} {'LAT':>6} {'PTOK':>6} {'MATH':<7}")
+    print(f"  {col1_header:<42} {'VERDICT':<11} {'LAT':>6} {'PTOK':>6} {'MATH':<7}")
     print(f"  {'─' * 76}")
     counts = {k: 0 for k in badge_styles}
     for r in results:
         tag = r["status_tag"]
         counts[tag] = counts.get(tag, 0) + 1
-        mname = r["target"][:41]
+        label = r.get("_row_label") or r["target"]
+        mname = label[:41]
         col, lbl = badge_styles.get(tag, ("", tag))
         badge = f"{col}{lbl:<11}{RESET}"
         lat = f"{r.get('latency_s', r.get('latency', 0)):.1f}s"
@@ -1121,7 +1319,10 @@ def print_combo_summary(combo_name, results):
 
 def main():
     parser = argparse.ArgumentParser(description="Audit forensik keaslian model & provider di 9Router")
-    parser.add_argument("target", help="Nama model (mis. bbb/deepseek-v4.1-flash-1017-stable) atau nama combo (mis. Mectov)")
+    parser.add_argument("target", nargs="?", help="Nama model (mis. bbb/deepseek-v4.1-flash-1017-stable) atau nama combo (mis. Mectov)")
+    parser.add_argument("-l", "--list", action="store_true", help="Tampilkan daftar semua combo, provider prefix, & setting 9Router")
+    parser.add_argument("--all-keys", action="store_true", help="Audit semua API key yang terdaftar pada provider tersebut")
+    parser.add_argument("-w", "--workers", type=int, default=4, help="Jumlah worker paralel saat cek combo / --all-keys (default: 4)")
     parser.add_argument("--via-router", action="store_true", help="Paksa request lewat 9Router lokal, bukan upstream langsung")
     parser.add_argument("--url", help="Base URL endpoint custom (mis. https://ai.kryzen.site/v1)")
     parser.add_argument("--key", help="API key untuk endpoint custom")
@@ -1133,46 +1334,121 @@ def main():
     mode_grp.add_argument("--fast", action="store_true", help="Skip cek tool calling & vision (default untuk combo)")
     args = parser.parse_args()
 
-    combos, prefix_map, router_overhead = load_db_context()
+    combos, prefix_map, router_meta = load_db_context()
 
+    if args.list:
+        print_list_context(combos, prefix_map, router_meta, json_mode=args.json)
+        return
+
+    if not args.target:
+        parser.print_help()
+        sys.exit(1)
+
+    workers = max(1, args.workers)
+
+    # Mode 1: Combo audit (parallelized)
     if not args.url and args.target in combos:
         models = combos[args.target]
         if args.limit > 0:
             models = models[:args.limit]
         deep = True if args.deep else False
         if not args.json:
-            print(f"{BOLD}Combo '{args.target}' ditemukan ({len(models)} model){RESET}")
-        results = []
-        for m in models:
-            res = audit_single_model(
+            print(f"{BOLD}Combo '{args.target}' ditemukan ({len(models)} model, workers={workers}){RESET}")
+
+        def _run_model(m):
+            return audit_single_model(
                 m,
                 prefix_map,
-                router_overhead=router_overhead,
+                router_meta=router_meta,
                 force_router=args.via_router,
                 timeout=args.timeout,
                 deep=deep,
                 json_mode=args.json,
+                emit=False,
             )
-            results.append(res)
+
+        if workers > 1 and len(models) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(models))) as ex:
+                results = list(ex.map(_run_model, models))
+        else:
+            results = [_run_model(m) for m in models]
+
         if args.json:
+            for r in results:
+                r.pop("_rendered", None)
             print(json.dumps({"combo": args.target, "results": results}, indent=2, ensure_ascii=False))
         else:
-            print_combo_summary(args.target, results)
-    else:
-        deep = False if args.fast else True
-        res = audit_single_model(
-            args.target,
-            prefix_map,
-            router_overhead=router_overhead,
-            force_router=args.via_router,
-            custom_url=args.url,
-            custom_key=args.key,
-            timeout=args.timeout,
-            deep=deep,
-            json_mode=args.json,
-        )
-        if args.json:
-            print(json.dumps(res, indent=2, ensure_ascii=False))
+            for r in results:
+                if r.get("_rendered"):
+                    print(r["_rendered"])
+            print_summary_table(f"REKAP COMBO: {args.target} ({len(results)} model)", results)
+        return
+
+    # Mode 2: --all-keys audit for a provider/model
+    if args.all_keys and not args.url and not args.via_router and "/" in args.target:
+        prefix, _ = args.target.split("/", 1)
+        if prefix in prefix_map and len(prefix_map[prefix].get("keys", [])) > 1:
+            key_entries = prefix_map[prefix]["keys"]
+            if args.limit > 0:
+                key_entries = key_entries[:args.limit]
+            deep = True if args.deep else False
+            if not args.json:
+                print(f"{BOLD}Audit --all-keys untuk '{args.target}' ({len(key_entries)} key, workers={workers}){RESET}")
+
+            def _run_key(idx_k):
+                idx, k_entry = idx_k
+                st_flag = "on" if k_entry["active"] else "off"
+                lbl = f"#{idx + 1}:{k_entry['conn_name']}({st_flag})"
+                r = audit_single_model(
+                    args.target,
+                    prefix_map,
+                    router_meta=router_meta,
+                    force_router=False,
+                    key_override=k_entry,
+                    conn_label=lbl,
+                    timeout=args.timeout,
+                    deep=deep,
+                    json_mode=args.json,
+                    emit=False,
+                )
+                r["_row_label"] = f"{lbl} → {args.target.split('/', 1)[1]}"
+                return r
+
+            indexed_keys = list(enumerate(key_entries))
+            if workers > 1 and len(indexed_keys) > 1:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(workers, len(indexed_keys))) as ex:
+                    results = list(ex.map(_run_key, indexed_keys))
+            else:
+                results = [_run_key(ik) for ik in indexed_keys]
+
+            if args.json:
+                for r in results:
+                    r.pop("_rendered", None)
+                    r.pop("_row_label", None)
+                print(json.dumps({"target": args.target, "results": results}, indent=2, ensure_ascii=False))
+            else:
+                for r in results:
+                    if r.get("_rendered"):
+                        print(r["_rendered"])
+                print_summary_table(f"REKAP ALL-KEYS: {args.target} ({len(results)} key)", results, col1_header="KEY / MODEL")
+            return
+
+    # Mode 3: Single model audit
+    deep = False if args.fast else True
+    res = audit_single_model(
+        args.target,
+        prefix_map,
+        router_meta=router_meta,
+        force_router=args.via_router,
+        custom_url=args.url,
+        custom_key=args.key,
+        timeout=args.timeout,
+        deep=deep,
+        json_mode=args.json,
+    )
+    if args.json:
+        res.pop("_rendered", None)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":
