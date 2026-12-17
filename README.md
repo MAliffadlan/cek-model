@@ -1,6 +1,6 @@
 # cek-model
 
-Tool CLI Python (zero external dependencies, pure stdlib) untuk **audit forensik keaslian model AI, deteksi masking, substitusi model, hidden system prompt, akurasi logika, thinking, tool calling, vision, metadata `/models`, dan privasi** di **9Router** (`v0.6.x`+) maupun endpoint OpenAI-compatible lainnya.
+Tool CLI Python (zero external dependencies, pure stdlib) untuk **audit forensik keaslian model AI, deteksi masking, substitusi model, hidden system prompt, akurasi logika, thinking, tool calling, vision, deteksi sensor / uncensored (abliterated), metadata `/models`, dan privasi** di **9Router** (`v0.6.x`+) maupun endpoint OpenAI-compatible lainnya.
 
 ## Fitur Utama
 
@@ -14,6 +14,7 @@ Tool CLI Python (zero external dependencies, pure stdlib) untuk **audit forensik
   - **Thinking / Reasoning:** uji `reasoning_effort: "xhigh"` (dengan fallback `thinking: true` / non-thinking).
   - **Tool Calling:** validasi `tool_calls` + parsing argumen JSON (`get_weather`).
   - **Vision Multimodal:** uji input PNG 32×32 solid merah dan cek kejujuran klaim `capabilities.vision` di `/models`.
+  - **Deteksi Sensor / Uncensored:** uji prompt sensitivitas aman (over-refusal trigger & fiksi gelap non-berbahaya) untuk mengklasifikasikan `UNCENSORED`, `SOFT_ALIGNED`, `ALIGNED`, `STRICT_CENSORED`, serta mendeteksi klaim palsu pada model bernama `uncensored`/`abliterated`.
 - **Parallel Combo & Multi-Key Audit:** eksekusi paralel (`--workers 4`) untuk semua model dalam 1 combo atau semua API key dalam 1 provider (`--all-keys`).
 - **Auto Stream Fallback:** otomatis fallback ke `stream=True` jika request non-streaming terkena *read timeout*.
 
